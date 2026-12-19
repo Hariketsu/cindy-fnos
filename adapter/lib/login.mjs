@@ -39,27 +39,30 @@ export function createLogin({ command, spawn = nodeSpawn, onExit = () => {}, war
       state = { state: 'starting', method };
       cancelled = false;
       let reason = '';
-      child = spawn(command, ['host-login', method], { stdio: ['ignore', 'pipe', 'pipe'] });
-      lines(child.stdout, line => {
+      const attempt = spawn(command, ['host-login', method], { stdio: ['ignore', 'pipe', 'pipe'] });
+      child = attempt;
+      lines(attempt.stdout, line => {
+        if (child !== attempt) return;
         const url = authorizeUrl(line);
         if (url && state.state === 'starting') state = { state: 'waiting', method, url };
       });
-      lines(child.stderr, line => {
+      lines(attempt.stderr, line => {
         const text = line.trim();
         if (!text || NOISE.test(text)) return;
         reason = text.slice(0, 300);
         warn(`login: ${reason}`);
       });
       const done = code => {
-        if (!child) return;
+        // A failed spawn emits error followed by close, possibly after a retry.
+        if (child !== attempt) return;
         child = null;
         if (code === 0) state = { state: 'succeeded' };
         else if (cancelled) state = { state: 'cancelled' };
         else state = { state: 'failed', reason: reason || `exit ${code}` };
         onExit(code);
       };
-      child.on('error', error => { reason = error.message; done(-1); });
-      child.on('close', code => done(code ?? -1));
+      attempt.on('error', error => { reason = error.message; done(-1); });
+      attempt.on('close', code => done(code ?? -1));
       return { ...state };
     },
     cancel() {
