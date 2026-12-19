@@ -28,7 +28,7 @@ Adapter 集成时要验证 / 加固：
 - [ ] 在飞牛 iframe 中实际选择单个文件，确认 `pickUserFile({ directory: false })` 授权后包用户能读取文件，取消操作不会申请目录权限；检查带扩展名的目录被 `showOpenResource` 识别为目录。
 - [ ] 真实网关在 GET 和 SSE 请求上是否带 Origin
 - [x] ~~Host 意外退出后端口被他人占用时发送 `X-Cindy-Host-Instance`~~（2026-12-19 核实 `v0.1.192` `server.mjs:221`：发送 `x-cindy-host-instance` 配合 loopback 无 Origin 和 Bearer 会使请求被视作 `isTrustedNativeClient`，不得为普通 Web 请求附加该头，继续由 `CLIENT_DROP` 丢弃）
-- [ ] 同一 NAS 其他端口的页面被视为同源（Origin 只比较主机名）
+- [x] Adapter 按协议、主机和端口校验 Origin。网关省略 Host 端口时仅兼容 HTTP 80/5666 或 HTTPS 443/5667；已离线验证，HTTPS 网关仍待实测。
 
 其他未决：
 

@@ -96,6 +96,64 @@ describe('adapter with a fixed Host port', () => {
     assert.equal(host.seen.length, 0);
   });
 
+  for (const [proto, gateway, standard] of [['http', 5666, 80], ['https', 5667, 443]]) {
+    const origin = `${proto}://nas.example`;
+    async function check(status, source, headers = {}) {
+      host.seen.length = 0;
+      const res = await request(ctx.socketPath, {
+        method: 'POST', path: `${PREFIX}/api/echo`, body: '{}',
+        headers: { host: 'NAS.example', 'x-forwarded-proto': proto, origin: source, ...headers },
+      });
+      assert.equal(res.status, status, JSON.stringify({ source, headers }));
+      if (status === 403) {
+        assert.deepEqual(JSON.parse(res.body), { error: 'origin_not_allowed' });
+        assert.equal(host.seen.length, 0);
+      } else {
+        assert.equal(host.seen[0].headers['x-forwarded-proto'], proto);
+        assert.equal(host.seen[0].headers['x-forwarded-host'], undefined);
+      }
+    }
+
+    test(`${proto} with a stripped Host port accepts only the matching gateway and default ports`, async () => {
+      await check(200, `${origin}:${gateway}`);
+      await check(200, origin);
+      await check(200, `${origin}:${standard}`);
+      await check(403, `${origin}:9999`);
+      await check(403, `${origin}:${proto === 'http' ? 5667 : 5666}`);
+      await check(403, `${proto === 'http' ? 'https' : 'http'}://nas.example`);
+      await check(403, origin, { 'sec-fetch-site': 'same-site' });
+    });
+
+    test(`${proto} normalizes explicit default ports and respects an explicit Host port`, async () => {
+      const host = `nas.example:${standard}`;
+      await check(200, origin, { host });
+      await check(200, `${origin}:${standard}`, { host });
+      await check(403, `${origin}:${gateway}`, { host });
+      await check(403, origin, { host: `nas.example:${gateway}` });
+      await check(200, `${origin}:8080`, { host: 'nas.example:8080', 'sec-fetch-site': 'same-origin' });
+      await check(200, `${proto}://[::1]:${gateway}`, { host: `[::1]:${gateway}` });
+      await check(403, `${proto}://[::1]:9999`, { host: `[::1]:${gateway}` });
+    });
+
+    test(`${proto} X-Forwarded-Host can narrow the accepted origin but cannot override Host`, async () => {
+      const forwarded = { 'x-forwarded-host': `nas.example:${gateway}` };
+      await check(200, `${origin}:${gateway}`, forwarded);
+      await check(403, origin, forwarded);
+      await check(403, `${origin}:${gateway}`, { ...forwarded, host: `nas.example:${standard}` });
+      await check(403, `${origin}:9999`, { 'x-forwarded-host': 'nas.example:9999' });
+      await check(403, origin, { 'x-forwarded-host': 'other.example' });
+      await check(403, origin, { 'x-forwarded-host': 'nas.example, other.example' });
+    });
+
+    test(`${proto} rejects malformed Origin and ambiguous forwarded protocol`, async () => {
+      for (const source of [`${origin}/path`, `${proto}://user@nas.example`, `${origin}?a`, 'null']) {
+        await check(403, source);
+      }
+      await check(403, origin, { 'x-forwarded-proto': '' });
+      await check(403, origin, { 'x-forwarded-proto': 'https, http' });
+    });
+  }
+
   test('denied routes never reach the Host', async () => {
     host.seen.length = 0;
     const cases = [

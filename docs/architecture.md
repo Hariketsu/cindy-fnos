@@ -186,7 +186,7 @@ flowchart LR
 ```
 
 1. **飞牛网关**只校验「已登录 NAS」。
-2. **Adapter** 再校验「是管理员」、Origin 是 NAS 自身，并且只转发白名单内的路由。登录页和登录接口经过同样的校验。
+2. **Adapter** 再校验「是管理员」，并且只转发白名单内的路由。登录页和登录接口经过同样的校验。请求带 `Origin` 时，协议必须匹配 `X-Forwarded-Proto`，主机和端口必须匹配 `Host`，显式的 80/443 按协议默认端口归一化。飞牛网关可能省略 `Host` 端口，这时只能把范围限定在 HTTP 80/5666 或 HTTPS 443/5667。若有 `X-Forwarded-Host`，还须与来源匹配，不能扩大允许范围。若浏览器同时发送 `Sec-Fetch-Site`，则只接受 `same-origin`。缺少这些端口线索时，同一协议下的两个兼容端口无法进一步区分。
 3. **Host bearer** 只保存在服务端，不暴露给浏览器。授权链接只含 PKCE challenge 和 `client_state`（哈希），取回授权码用的 `pollSecret` 留在 `cindy-host login` 进程内。
 4. **Agent** 以包用户身份运行，不用 root，不加入额外的用户组；只能访问工作区和管理员授权的目录。
 
