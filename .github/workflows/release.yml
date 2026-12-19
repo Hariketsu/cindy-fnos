@@ -220,7 +220,7 @@ jobs:
           | amd64 | x86_64 |
           | arm64 | ARM |
 
-          中国大陆版和国际版使用独立的账号体系。每个 `.fpk` 安装包在构建时锁定对应版本，安装后不能切换版本。下载与你的 NAS CPU 架构和账号区域相符的包，在飞牛应用中心选择「手动安装」。
+          中国大陆版和国际版使用独立的账号体系。每个 \`.fpk\` 安装包在构建时锁定对应版本，安装后不能切换版本。下载与你的 NAS CPU 架构和账号区域相符的包，在飞牛应用中心选择「手动安装」。
 
           下载后可使用以下命令校验文件完整性：
 
@@ -230,7 +230,7 @@ jobs:
 
           ## English
 
-          This release packages the pinned upstream Cindy commit above. Choose the package matching your NAS architecture and account region, then verify it with `sha256sum -c SHA256SUMS.txt`.
+          This release packages the pinned upstream Cindy commit above. Choose the package matching your NAS architecture and account region, then verify it with \`sha256sum -c SHA256SUMS.txt\`.
           EOF
           assets=()
           for region in cn global; do

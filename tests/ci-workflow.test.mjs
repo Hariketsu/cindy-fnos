@@ -249,4 +249,7 @@ esac
   assert.match(notes, /global \| 国际版/);
   assert.match(notes, /https:\/\/github\.com\/makecindy\/cindy\/commit\/locked/);
   assert.match(notes, /sha256sum -c SHA256SUMS\.txt/);
+  assert.match(notes, /`\.fpk`/);
+  assert.match(notes, /`sha256sum -c SHA256SUMS\.txt`/);
+  assert.doesNotMatch(notes, /: OK/);
 });
