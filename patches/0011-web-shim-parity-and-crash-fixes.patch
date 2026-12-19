@@ -1,0 +1,1523 @@
+# Local patch 0011 (Web shim full settings parity, /api/web-ipc wiring, crash fixes & contract tests)
+# Upstream issue: TBD (wire 168 Host Web IPC operations in apps/web/shim.js, fix Billing/Voice/Storage/
+#                 PiPackages/SshKeys crashes, fix legacyRecoveryStatus banner, Pi-only capabilities 404s,
+#                 sync channel invariants, SSE subscriptions, and desktop-only fallback shapes)
+# Removal:        Delete once upstream web shim covers these operations and contracts and upstream.lock moves past it.
+
+diff --git a/apps/host/src/web-shim-contracts.test.mjs b/apps/host/src/web-shim-contracts.test.mjs
+new file mode 100644
+index 0000000000..21e0d9453a
+--- /dev/null
++++ b/apps/host/src/web-shim-contracts.test.mjs
+@@ -0,0 +1,386 @@
++import assert from 'node:assert/strict';
++import { registerHooks } from 'node:module';
++import test from 'node:test';
++import vm from 'node:vm';
++
++const shimUrl = new URL('../../web/shim.js', import.meta.url).href;
++const tableUrl = new URL('../../web/web-ipc-table.js', import.meta.url).href;
++let script;
++const resolver = registerHooks({
++  load(url, context, next) {
++    if (url !== shimUrl) return next(url, context);
++    const module = next(url, { ...context, format: 'module' });
++    const source = Buffer.from(module.source).toString();
++    script = new vm.Script(source.slice(source.indexOf('(function installCindyHostShim')), { filename: 'shim.js' });
++    return { format: 'module', source: '', shortCircuit: true };
++  },
++  resolve(id, context, next) {
++    const path = id === './inputDevices' || id === './hostIpcEntries/skillhub.js' ? id.replace(/\.js$/, '') + '.ts' : id;
++    const result = next(path, context);
++    if (result.url === tableUrl) return { ...result, format: 'module' };
++    if (result.url.endsWith('.ts') && !result.format) return { ...result, format: 'module-typescript' };
++    return result;
++  },
++});
++const table = await import('../../web/web-ipc-table.js');
++const contract = await import('../../../packages/maker-shared/src/hostChannelContract.ts');
++const workLouder = await import('../../desktop/src/shared/workLouderCodex.ts');
++const gamepad = await import('../../desktop/src/shared/xboxGamepad.ts');
++await import('../../web/shim.js');
++resolver.deregister();
++
++const owner = { dataOwnerId: 'account', ownerGeneration: 1 };
++const base = '/app/cindy';
++function browser(reply = () => ({}), boot = {}) {
++  const calls = [];
++  const opened = [];
++  const window = {
++    __CINDY_BASE__: `${base}/`,
++    __cindyBoot: { auth: { ownerId: owner.dataOwnerId, ownerGeneration: 1 }, webIpcRuntime: 'initial', ...boot },
++    addEventListener() {}, open: (...args) => opened.push(args),
++  };
++  let stream;
++  script.runInNewContext({
++    ...contract, ...table, ...workLouder, ...gamepad, window, URL, AbortController, TextDecoder, console,
++    location: { href: `https://example.test${base}/#/settings` },
++    navigator: { platform: 'linux', clipboard: { writeText() {} } },
++    document: { createElement: () => ({ dataset: {} }), head: { appendChild() {} } },
++    installAnalyticsRegionGuard() {}, TAPDB_EVENT_URL_BY_REGION: {},
++    startHostEventStream(options) { stream = options; return { authorizationRequired() {} }; },
++    async fetch(url, options) {
++      const body = JSON.parse(options.body);
++      calls.push({ url, ...options, body });
++      const result = await reply(url.slice(base.length), body);
++      return result instanceof Response ? result : Response.json(result);
++    },
++  });
++  calls.length = 0;
++  const call = (path, ...args) => path.split('.').reduce((api, key) => api[key], window.electronAPI)(...args);
++  return { api: window.electronAPI, window, calls, opened, call, push: stream.onEvent };
++}
++
++const renderResults = {
++  'billing.listPaymentHistory': { records: [{ recordId: 'receipt' }], nextCursor: 'next' },
++  'billing.listPurchasedGiftCards': { cards: [], nextCursor: null },
++  'maker.listPiPackages': { available: false, packages: [] },
++  'dialogueWorkspace.get': { directory: '/work', isCustomized: true },
++  'buddyWorkspace.get': { directory: '/buddy', isCustomized: false },
++  'projectsRoot.get': { path: '/projects', exists: true, source: 'default' },
++  'taskExportDirectory.get': { path: null, exists: false, unreadable: false },
++};
++
++for (const [operation, result] of Object.entries(renderResults)) {
++  test(`${operation} delivers usable data and rejects malformed or failed reads before caching`, async () => {
++    let reply = { result };
++    const b = browser(() => reply);
++    const args = operation.startsWith('billing.') ? [{ limit: 20, cursor: 'page' }] : [];
++    assert.deepEqual(structuredClone(await b.call(operation, ...args)), result);
++    assert.deepEqual(b.calls[0].body.args, args);
++    reply = { result: operation.endsWith('.get') ? { path: null } : [] };
++    await assert.rejects(b.call(operation, ...args), { code: 'INVALID_HOST_RESPONSE' });
++    reply = Response.json({ error: 'PRECONDITION_FAILED', message: 'Unavailable', reason: 'PROFILE_HELD' }, { status: 409 });
++    await assert.rejects(b.call(operation, ...args), { code: 'PRECONDITION_FAILED', reason: 'PROFILE_HELD' });
++  });
++}
++
++test('the route table contains no duplicate keys or shadowed Web IPC operations', async () => {
++  const operations = table.WEB_IPC_OPERATIONS;
++  assert.equal(new Set(operations).size, operations.length);
++  const b = browser((path, body) => ({ result: renderResults[body?.operation?.replace(/\.reset$/, '.get')]
++    ?? (body?.operation === 'maker.mutatePiPackage' ? renderResults['maker.listPiPackages'] : undefined) }));
++  const shared = contract.createHostChannelHandlers(() => {});
++  assert.deepEqual(operations.filter(name => Object.hasOwn(shared, name)), []);
++  assert.equal(operations.length, 168);
++  for (const operation of operations) {
++    await b.call(operation);
++    assert.equal(b.calls.at(-1).url, `${base}/api/web-ipc`);
++    assert.equal(b.calls.at(-1).body.operation, operation);
++  }
++});
++
++test('Web IPC uses the current runtime, cookie, owner and exact preload arguments', async () => {
++  const b = browser(path => path === '/api/auth/state' ? { ...owner, webIpcRuntime: 'updated' } : {});
++  assert.equal(await b.api.maker.setProviderOrder('account', 1, ['provider']), undefined);
++  const request = b.calls[0];
++  assert.equal(request.url, `${base}/api/web-ipc`);
++  assert.equal(request.method, 'POST');
++  assert.equal(request.credentials, 'same-origin');
++  assert.deepEqual(structuredClone(request.headers), { 'content-type': 'application/json' });
++  assert.deepEqual(request.body, { version: 1, runtime: 'initial', owner, operation: 'maker.setProviderOrder', args: [{ ...owner, providerIds: ['provider'] }] });
++  await b.api.authInitialize();
++  for (const [operation, args, packed = args] of [
++    ['maker.syncModelVisibility', ['account', 1, { key: true }, 'policy']],
++    ['maker.agentResourceSettingsSet', ['maxConcurrentCommands', 3], [{ key: 'maxConcurrentCommands', value: 3 }]],
++    ['maker.gitSafetySet', [true], ['all-projects']], ['maker.gitSafetySet', [false], ['off']],
++    ['maker.gitSafetySet', ['existing-git']], ['maker.codexCompactionSet', [null, owner]],
++    ['maker.compactionSetPct', [60, owner]], ['maker.piCompactionSetPct', [80, owner]],
++    ['maker.piKernel.getState', [], [false]], ['maker.piKernel.getState', [true]],
++    ['maker.plugins.list', [undefined, true, undefined], [null, true]],
++    ['maker.usage.getAccount', ['pi', undefined], ['pi']], ['maker.schedule.resume', ['schedule', { revision: 1 }]],
++    ['skillhub.sync', [['slug']], [{ slugs: ['slug'] }]], ['skillhub.sync', [{ skills: [] }]],
++    ['skillhub.info', ['skill', 'market'], [{ name: 'skill', catalogScope: 'market' }]],
++    ['skillhub.getUsageSummary', [{ name: 'skill', mdPath: '/private/path' }], [{ name: 'skill' }]],
++    ['skillhub.hasSnapshot', ['skill'], [{ name: 'skill' }]], ['skillhub.listPublishedVersions', ['skill'], [{ name: 'skill' }]],
++    ['localDb.messages.around', ['session', 'message', { radius: 5 }]],
++  ]) {
++    await b.call(operation, ...args);
++    assert.deepEqual(b.calls.at(-1).body, { version: 1, runtime: 'updated', operation, owner, args: packed });
++  }
++});
++
++test('signed-out and uninitialized browsers do not send Web IPC', async () => {
++  for (const boot of [{ auth: {} }, { auth: { ownerId: '   ' } }, { webIpcRuntime: '' }, { webIpcRuntime: null }]) {
++    const b = browser(undefined, boot);
++    await assert.rejects(b.api.maker.schedule.create({}), { code: boot.auth ? 'OWNER_CHANGED' : 'WEB_IPC_RUNTIME_STALE' });
++    assert.deepEqual(b.calls, []);
++  }
++});
++
++for (const change of [{ dataOwnerId: 'other' }, { ownerGeneration: 2 }, { webIpcRuntime: 'restart' }]) {
++  test(`an in-flight result cannot cross a change in ${Object.keys(change)[0]}`, async () => {
++    const pending = Promise.withResolvers();
++    const b = browser(path => path === '/api/web-ipc' ? pending.promise : {});
++    const first = b.api.billing.getBalance();
++    const { signal } = b.calls[0];
++    b.push({ type: 'auth_changed', ...owner, ...change });
++    assert.equal(signal.aborted, true);
++    pending.resolve({ result: 0 });
++    await assert.rejects(first, { code: change.webIpcRuntime ? 'WEB_IPC_RUNTIME_STALE' : 'OWNER_CHANGED' });
++    assert.equal(await b.api.billing.getBalance(), 0);
++    assert.equal(b.calls.at(-1).signal.aborted, false);
++  });
++}
++
++test('voice history and permission reads stay synchronous through updates and account switches', async () => {
++  const b = browser(() => ({}), { voiceInput: { settings: {}, history: ['a', 'b'] } });
++  const voice = b.api.voiceInput;
++  assert.deepEqual(structuredClone(voice.getHistory(1)), ['a']);
++  for (const limit of [undefined, 0, -1, 1.5, 3]) assert.deepEqual(structuredClone(voice.getHistory(limit)), ['a', 'b']);
++  assert.deepEqual(structuredClone(voice.getHistoryForRefinement()), ['a', 'b']);
++  const denied = { ok: true, status: 'denied' };
++  assert.deepEqual(structuredClone(voice.getMicrophonePermissionCached()), denied);
++  assert.deepEqual(structuredClone(voice.getSystemPermissionsCached()), { microphone: denied, inputMonitoring: denied, accessibility: denied });
++  assert.equal(voice.supportsGlobalShortcut, false);
++  assert.equal((await voice.setGlobalShortcut(null)).ok, true);
++  assert.deepEqual(structuredClone(await voice.setGlobalShortcut({ code: 'KeyA' })), {
++    ok: false, error: 'Global shortcuts are unavailable in browser mode', errorCode: 'unavailable',
++  });
++  const seen = [];
++  voice.onDataChanged(() => seen.push(voice.getHistory(1)[0]));
++  b.push({ type: 'settings_changed', domain: 'voiceInput', value: { history: ['c'] } });
++  assert.deepEqual(seen, ['c']);
++  assert.equal(voice.getHistoryForRefinement()[0], 'c');
++  b.push({ type: 'auth_changed', dataOwnerId: null, ownerGeneration: 2 });
++  assert.deepEqual(structuredClone(voice.getHistory(1)), []);
++  assert.deepEqual(structuredClone(voice.getHistoryForRefinement()), []);
++  for (const key of ['dictionaryEntries', 'dictionaryCandidates']) assert.deepEqual(structuredClone(voice.getDataSnapshot().settings[key]), []);
++  const model = await voice.getModelSelection();
++  assert.equal(model.readiness.ok, false);
++  assert.equal(model.selection.serviceModeConfigured, false);
++  assert.deepEqual(structuredClone(model.asrProfiles), []);
++  assert.deepEqual(structuredClone(model.refinerProfiles), []);
++  assert.equal((await voice.speakerFilter.getStatus()).enrolled, false);
++  assert.equal((await voice.localAsr.getStatus()).modelState, 'missing');
++  assert.deepEqual(structuredClone(await b.api.voiceConversation.models()), []);
++  assert.deepEqual(structuredClone(await b.api.voiceConversation.realtimeModels()), []);
++});
++
++test('unsupported synchronous voice writes keep legacy data on the renderer error path', () => {
++  const b = browser();
++  for (const action of ['migrateLegacyRendererData', 'recordHistory', 'updateHistoryEntry', 'deleteHistoryEntry']) {
++    assert.throws(() => b.api.voiceInput[action]('entry'), { code: 'HOST_CHANNEL_UNSUPPORTED' });
++  }
++  assert.deepEqual(b.calls, []);
++});
++
++test('Pi-only rosters coalesce probes, invalidate on pushes, and preserve real catalog failures', async () => {
++  let attempts = 0;
++  const b = browser(path => {
++    if (path === '/api/agents') return ['pi'];
++    if (path === '/api/capabilities' && ++attempts === 1) return Response.json({ error: 'INTERNAL', message: 'Catalog failed' }, { status: 500 });
++    return { capabilities: { streaming: true } };
++  });
++  const maker = b.api.maker;
++  await Promise.all(['claude-code', 'codex'].map(kind => assert.rejects(maker.getCapabilities(kind), { code: 'AGENT_NOT_REGISTERED' })));
++  assert.deepEqual(b.calls.map(c => c.url), [`${base}/api/agents`]);
++  await assert.rejects(maker.getCapabilities('pi'), { code: 'INTERNAL' });
++  assert.equal((await maker.getCapabilities('pi')).streaming, true);
++  await maker.getCapabilities('pi');
++  assert.equal(attempts, 2);
++  for (const event of [
++    { type: 'plugin_push', channel: 'maker:agents:changed' }, { type: 'plugin_push', channel: 'maker:provider:changed' },
++    { type: 'auth_changed', ...owner, ownerGeneration: 2 }, { type: 'auth_changed', ...owner, ownerGeneration: 2, webIpcRuntime: 'next' },
++  ]) {
++    b.push(event);
++    await maker.getCapabilities('pi');
++    assert.deepEqual(b.calls.slice(-2).map(c => c.url), [`${base}/api/agents`, `${base}/api/capabilities`]);
++  }
++  await maker.send('session', 'hello');
++  assert.equal(b.calls.at(-1).body.agentKind, 'pi');
++});
++
++test('only safe external and payment URLs open in isolated tabs', async () => {
++  const https = 'https://pay.example.test/path';
++  let url = https;
++  const b = browser(() => ({ result: { url } }));
++  for (const bad of ['javascript:alert(1)', 'data:,x', 'file:///tmp/test', 'invalid', '//example.test']) {
++    assert.equal((await b.api.openExternal(bad)).success, false);
++  }
++  const http = 'http://example.test/';
++  url = http;
++  assert.equal((await b.api.billing.openPaymentRedirect({ url })).success, false);
++  assert.equal((await b.api.billing.openSubscriptionPortal()).success, false);
++  assert.deepEqual(b.opened, []);
++  url = https;
++  assert.equal((await b.api.billing.openSubscriptionPortal()).success, true);
++  assert.equal(b.calls.at(-1).body.operation, 'billing.openSubscriptionPortal');
++  assert.deepEqual(b.calls.at(-1).body.args, []);
++  assert.equal((await b.api.billing.openPaymentRedirect({ url })).success, true);
++  assert.equal((await b.api.openExternal(http)).success, true);
++  await b.api.maker.openSessionInNewWindow('/bots/groups/group');
++  assert.deepEqual(b.opened, [https, https, http, `https://example.test${base}/#/bots/groups/group`].map(u => [u, '_blank', 'noopener,noreferrer']));
++  b.window.open = () => null;
++  assert.equal((await b.api.openExternal(https)).success, false);
++});
++
++test('shell, attention, effort and session deletion requests use Host HTTP shapes', async () => {
++  const b = browser();
++  await b.api.terminal.getDefaultShellPref();
++  await b.api.terminal.listAvailableShells();
++  await b.api.notificationClearSessionAttention('task', 'read', 'token');
++  await b.api.notificationMarkSessionUnread('task');
++  await b.api.notificationListManualUnread();
++  await b.api.maker.setEffort('task', 'high', { taskChoice: true });
++  await b.api.localDb.sessions.update('task', { status: 'deleted', deleteTarget: 'side-chat' });
++  assert.deepEqual(b.calls.map(c => [c.url.slice(base.length), c.body]), [
++    ['/api/terminal/get-default-shell-pref', {}], ['/api/terminal/list-available-shells', {}],
++    ['/api/notifications/clear-session-attention', { sessionId: 'task', intent: 'read', expectedCompletionToken: 'token' }],
++    ['/api/notifications/mark-session-unread', { sessionId: 'task' }], ['/api/notifications/list-manual-unread', null],
++    ['/api/sessions/set-effort', { sessionId: 'task', effort: 'high', options: { taskChoice: true } }],
++    ['/api/sessions/update', { sessionId: 'task', patch: { status: 'deleted' }, deleteTarget: 'side-chat' }],
++  ]);
++});
++
++test('plugin pushes refresh the synchronous roster and reach each subscriber', async () => {
++  let ghosts = [];
++  const b = browser(() => ghosts);
++  await new Promise(resolve => setImmediate(resolve));
++  assert.equal((await b.api.ghosts.legacyRecoveryStatus()).state, 'none');
++  assert.equal(b.api.ghosts.listSync().ghosts.length, 0);
++  ghosts = [{ id: 'plugin' }];
++  for (const [channel, subscription] of Object.entries({
++    'ghosts:changed': 'ghosts.onChanged',
++    'database-size-warning:changed': 'localDb.databaseSizeWarning.onChanged',
++    'usage:today-spend-changed': 'maker.usage.onTodaySpendChanged',
++    'usage:today-tokens-changed': 'maker.usage.onTodayTokensChanged',
++    'usage:model-pricing-changed': 'maker.usage.onModelPricingChanged',
++    'usage:reference-model-pricing-changed': 'maker.usage.onReferenceModelPricingChanged',
++    'maker:mcp:changed': 'maker.onMcpChanged', 'maker:pi-packages:changed': 'maker.onPiPackagesChanged',
++    'maker:plugin-engines-changed': 'maker.onPluginEnginesChanged', 'maker:agents:changed': 'maker.onAgentsChanged',
++    'skillhub:local-state-changed': 'skillhub.onLocalStateChanged',
++    'skillhub:usage-analytics-refreshed': 'skillhub.onUsageAnalyticsRefreshed',
++  })) {
++    const seen = [];
++    b.call(subscription, value => seen.push(value));
++    b.push({ type: 'plugin_push', channel, payload: channel });
++    assert.deepEqual(seen, [channel]);
++  }
++  await new Promise(resolve => setImmediate(resolve));
++  assert.deepEqual(structuredClone(b.api.ghosts.listSync().ghosts), ghosts);
++});
++
++test('memory, schedule and both session listeners receive the right payloads', () => {
++  const b = browser();
++  const received = [];
++  for (const prefix of ['localDb.sessions', 'localDb.sessionsPush']) {
++    for (const name of ['onCreated', 'onPatched']) b.call(`${prefix}.${name}`, (data, stamp) => received.push([prefix, name, data, stamp]));
++  }
++  b.api.maker.schedule.onEvent((event, stamp) => received.push([event, stamp]));
++  b.api.appPreferenceControl.onSettingsChanged(data => received.push(data));
++  b.push({ type: 'settings_changed', domain: 'memory', value: owner });
++  b.push({ type: 'schedule_event', event: { id: 1 }, ownerStamp: owner });
++  b.push({ type: 'session_changed', ownerStamp: owner, action: 'create', session: { id: 'a' } });
++  b.push({ type: 'session_changed', ownerStamp: owner, sessionId: 'a', patch: { title: 'test' } });
++  b.push({ type: 'session_changed', ownerStamp: owner, sessionId: 'a', action: 'discard_provisional' });
++  assert.deepEqual(structuredClone(received), [
++    { section: 'memory', ownerStamp: owner }, [{ id: 1 }, owner],
++    ...[['onCreated', { id: 'a' }], ['onPatched', { sessionId: 'a', patch: { title: 'test' } }],
++      ['onPatched', { sessionId: 'a', patch: { status: 'deleted' } }]].flatMap(([name, payload]) =>
++      ['localDb.sessions', 'localDb.sessionsPush'].map(prefix => [prefix, name, payload, owner])),
++  ]);
++});
++
++test('settings writes invalidate synchronous snapshots before dispatch', async () => {
++  const b = browser((url, body) => ({ value: body.op ?? url.split('/').at(-1) }));
++  for (const [getter, actions] of [
++    ['appearanceSettings.getSync', ['appearanceSettings.setPatch', 'appearanceSettings.reset']],
++    ['layout.getStateSync', ['layout.set', 'layout.reset']],
++    ['appShortcuts.getState', ['appShortcuts.setOverride', 'appShortcuts.clearOverride', 'appShortcuts.resetAll']],
++  ]) {
++    for (const action of actions) {
++      const previous = b.call(getter);
++      await b.call(action, 'id');
++      assert.notEqual(b.call(getter), previous);
++    }
++  }
++  assert.equal(b.api.appShortcuts.setRecording(true), undefined);
++});
++
++test('desktop-only settings expose disabled states with usable fields', async () => {
++  const b = browser();
++  for (const [path, expected] of Object.entries({
++    'remoteSsh.listLocalKeys': { keys: [] }, 'remotePrecreatedWorktreeLedger.list': { records: [], storageReadable: false },
++    'taskManagement.read': { enabled: false, days: 30 },
++    worktreeGetAutoCleanupPolicy: { enabled: false, idleDays: 14, deleteMergedBranches: false, customized: false },
++    'cindyMediaStorage.scan': { success: false, error: 'unsupported_in_web' },
++    'providerShare.readReceivedNotes': {}, 'maker.claudeOAuthStatus': { authorized: false },
++    'localThemes.list': { success: true, themes: [], diagnostics: [] },
++    'wechatBot.getState': { phase: 'disconnected', bound: false, queuedTasks: 0 },
++    'wechatBot.getChannelSettings': { version: 1, workingDir: null, workingDirAvailable: false, companionBotId: null },
++    'botImConnection.list': { connections: [] }, 'browserBackend.probeSourceRead': { readable: false },
++    'maker.computer.cancelPermissionGrant': { cancelled: false }, getStructuredDiagnosticsStatus: null,
++    'windowBehavior.getMenubarState': { available: false, enabled: false },
++    'hookControl.get': { hook: null }, 'pluginMarket.recommendations': [],
++    'maker.memoryTidyStatus': { cadence: 'off', isCustomCadence: false, running: false, lastRunAt: null, lastOutcome: null, lastSummary: null, lastTouchedBots: [], nextEligibleAt: null },
++  })) assert.deepEqual(structuredClone(await b.call(path)), expected, path);
++  const api = b.api;
++  assert.equal((await api.feishuBot.getState()).hasSecret, false);
++  assert.equal((await api.feishuBot.registrationBegin('feishu')).ok, false);
++  assert.equal((await api.wechatBot.chooseWorkingDirectory()).canceled, true);
++  assert.equal((await api.wecomGroupNotification.getState()).configured, false);
++  assert.equal((await api.botImConnection.getPersonalReplyTarget({ channel: 'feishu' })).channel, 'feishu');
++  assert.equal((await api.appearanceSettings.wallpaperPlaylist({ type: 'get' })).entries.length, 0);
++  assert.equal((await api.pluginMarket.query({})).items.length, 0);
++  assert.equal((await api.browserBackend.getState()).isOverride, false);
++  assert.equal((await api.browserBackend.getHealth()).canRecover, false);
++  assert.equal((await api.maker.computer.status()).installed, false);
++  assert.equal((await api.maker.computer.checkUpdate()).currentVersion, null);
++  assert.equal((await api.getAutoUpdateSettings()).autoRelaunchOnIdle, false);
++  assert.equal((await api.getLogUploadSettings()).targetConfigured, false);
++  assert.equal((await api.aiVirtualDisplay.status()).capabilities.create, false);
++  for (const [name, keys] of [['workLouderCodex', workLouder.WORKLOUDER_MODELS], ['xboxGamepad', gamepad.GAMEPAD_FAMILIES]]) {
++    for (const action of ['getState', 'probe']) {
++      const result = await api[name][action]();
++      assert.deepEqual(Object.keys(result), keys);
++      for (const key of keys) {
++        assert.equal(result[key].connectionStatus, 'unavailable');
++        assert.equal(result[key].settings.deviceEnabled, false);
++      }
++    }
++  }
++  assert.deepEqual(b.calls, []);
++});
++
++test('unsupported actions never issue HTTP requests or pretend to save', async () => {
++  const b = browser();
++  for (const path of [
++    'localDb.maintenance.scan', 'localDb.maintenance.schedule', 'cindyMediaStorage.cleanup', 'taskExportDirectory.reset',
++    'localDb.orcaWorkflows.setCollaborationSetting', 'localDb.orcaWorkflows.resetCollaborationSettings',
++    'localDb.sessionImport.cancel', 'localDb.sessionImport.relocate', 'sharedTask.account', 'sharedTask.host',
++    'maker.piKernel.install', 'browserBackend.setKind', 'terminal.setDefaultShellPref', 'profileUpdate',
++    'remoteSsh.generateKey', 'deviceLink.setEnabled', 'appearanceSettings.wallpaperPlaylist',
++    'skillhub.setEnabled', 'skillhub.writeFile', 'skillhub.renameLocal',
++    ...['pickDestination', 'pickLocal', 'install', 'cancelInstall', 'uninstall', 'retryUninstallCleanup', 'importLocal'].map(key => `skillhub.${key}`),
++  ]) await assert.rejects(b.call(path, { type: 'add', action: 'close' }), { code: 'HOST_CHANNEL_UNSUPPORTED' }, path);
++  assert.deepEqual(b.calls, []);
++});
+diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
+index d195dd5402..ad3123ff92 100644
+--- a/apps/host/src/web-shim.test.mjs
++++ b/apps/host/src/web-shim.test.mjs
+@@ -15,7 +15,13 @@ import { buildWebShim } from './web-client-build.mjs';
+ import { createHostServer } from './server.mjs';
+ import { createHostService } from './service.mjs';
+ 
+-const source = await buildWebShim(fileURLToPath(new URL('../../web/shim.js', import.meta.url)));
++const entry = fileURLToPath(new URL('../../web/shim.js', import.meta.url));
++const source = await buildWebShim(entry);
++
++test('the browser shim has no duplicate object keys', async () => {
++  const { build } = await import('esbuild');
++  await build({ entryPoints: [entry], write: false, logOverride: { 'duplicate-object-key': 'error' } });
++});
+ const cleanups = [];
+ afterEach(() => { for (const close of cleanups.splice(0)) close(); });
+ function browser(respond = () => ({}), script = source, openEvents = (_url, { signal }) => new Promise((_resolve, reject) => {
+@@ -147,7 +153,7 @@ test('both auth API shapes use the same Host routes', async () => {
+ 
+ test('a proxy path prefix reaches Host requests, chat, events and logout', async () => {
+   const streams = [];
+-  const b = browser(() => ({}), `window.__CINDY_BASE__ = '/cindy/';${source}`, (url, { signal }) => {
++  const b = browser(url => url.endsWith('/api/agents') ? ['pi'] : {}, `window.__CINDY_BASE__ = '/cindy/';${source}`, (url, { signal }) => {
+     streams.push(url);
+     return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+   });
+@@ -409,14 +415,14 @@ test('task tags and conversation search reach the Host business service', async
+ test('unsupported web actions cannot report a successful save or execution', async () => {
+   const b = browser();
+   for (const action of [
+-    () => b.api.maker.schedule.create({ prompt: 'test' }),
+-    () => b.api.maker.createCustomMcpServer({ name: 'test' }),
+-    () => b.api.maker.setGoal('test-session', { text: 'test' }),
++    () => b.api.maker.schedule.createFromTemplate({}),
++    () => b.api.skillhub.install({ name: 'test' }),
++    () => b.api.maker.clearGoal('test-session'),
+     () => b.api.localDb.sessionImport.start({}),
+     () => b.api.profileUpdate({ name: 'test' }),
+     () => b.api.authSwitchAccount('another-account'),
+     () => b.api.browserBackend.setKind('chrome'),
+-    () => b.api.maker.plugins.setEnabled(true),
++    () => b.api.pluginMarket.install('plugin', {}),
+     () => b.api.maker.android.setAdbPath('/adb'),
+     () => b.api.maker.memoryReset(),
+     () => b.api.setAutoUpdateSettings({ autoUpdate: true }),
+@@ -492,6 +498,7 @@ test('a failed capabilities request can recover without reloading the page', asy
+   let attempt = 0;
+   const b = browser(url => {
+     if (url === '/api/ghosts') return [];
++    if (url === '/api/agents') return ['codex'];
+     if (++attempt === 1) throw new Error('temporarily disconnected');
+     return { agentKind: 'codex', capabilities: { streaming: true } };
+   });
+diff --git a/apps/web/shim.js b/apps/web/shim.js
+index 6b53eff452..1ad5218e71 100644
+--- a/apps/web/shim.js
++++ b/apps/web/shim.js
+@@ -4,6 +4,12 @@ import { sha256 } from '@noble/hashes/sha256';
+ import { bytesToHex } from '@noble/hashes/utils';
+ import { TAPDB_EVENT_URL_BY_REGION } from '../desktop/src/shared/endpoints.ts';
+ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
++import { WEB_IPC_OPERATIONS, webIpcArgs } from './web-ipc-table.js';
++import {
++  WORKLOUDER_MODELS, WORKLOUDER_CODEX_EMPTY_DEVICE_STATE, WORKLOUDER_CODEX_AGENT_SLOT_COUNT,
++  createWorkLouderCodexDefaultSettings,
++} from '../desktop/src/shared/workLouderCodex.ts';
++import { GAMEPAD_FAMILIES, createXboxGamepadDefaultSettings, emptyGamepadDevice } from '../desktop/src/shared/xboxGamepad.ts';
+ 
+ (function installCindyHostShim() {
+   if (typeof window !== 'undefined') {
+@@ -81,13 +87,30 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     eventUrlByRegion: TAPDB_EVENT_URL_BY_REGION,
+     readRealm: () => window.__cindyBoot?.auth?.realm ?? null,
+   });
++  function voiceSnapshot(value) {
++    const settings = value?.settings;
++    return {
++      settings: {
++        ...settings, shortcut: null,
++        dictionaryEntries: Array.isArray(settings?.dictionaryEntries) ? settings.dictionaryEntries : [],
++        dictionaryCandidates: Array.isArray(settings?.dictionaryCandidates) ? settings.dictionaryCandidates : [],
++      },
++      history: Array.isArray(value?.history) ? value.history : [],
++    };
++  }
++  function updateVoiceSnapshot(value) {
++    settingsMirror.voiceInput = voiceSnapshot(value);
++    for (const key of syncSnapshots.keys()) {
++      if (key.startsWith('voiceInput.')) syncSnapshots.delete(key);
++    }
++  }
+   const settingsMirror = {
+     appearance: boot.appearance ?? {},
+     layout: boot.layout ?? null,
+     analytics: boot.analytics ?? {},
+     appShortcuts: boot.appShortcuts ?? { overrides: {}, platform: 'linux' },
+     sidebar: boot.sidebar ?? { pinnedOrder: [], hiddenProjectKeys: [], hiddenMainViewGhostIds: [] },
+-    voiceInput: boot.voiceInput ?? { settings: {}, history: [] },
++    voiceInput: voiceSnapshot(boot.voiceInput),
+   };
+   const ownerStamp = () => ({
+     dataOwnerId: boot.auth?.ownerId ?? null,
+@@ -95,6 +118,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+   });
+   const sameOwner = (a, b) => (a.dataOwnerId ?? null) === (b.dataOwnerId ?? null)
+     && (a.ownerGeneration ?? 0) === (b.ownerGeneration ?? 0);
++  let ownerRequests = new AbortController();
+   let ownerSettingsReady = true;
+   let profileLoad = null;
+   let settingsChanged = false;
+@@ -112,19 +136,26 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+   }
+   async function applyAuthState(auth, publish, signal) {
+     const changed = !sameOwner(ownerStamp(), auth);
++    const runtimeChanged = typeof auth.webIpcRuntime === 'string' && auth.webIpcRuntime !== boot.webIpcRuntime;
++    if (runtimeChanged) boot.webIpcRuntime = auth.webIpcRuntime;
++    if (changed || runtimeChanged) {
++      const reason = changed ? 'OWNER_CHANGED' : 'WEB_IPC_RUNTIME_STALE';
++      ownerRequests.abort(Object.assign(new Error(reason), { code: reason }));
++      ownerRequests = new AbortController();
++      invalidateAgents();
++    }
+     latestAuth = auth;
+     boot.auth = { user: auth.user, ownerId: auth.dataOwnerId ?? null, ownerGeneration: auth.ownerGeneration ?? 0,
+       realm: auth.authenticated === true ? auth.realm ?? null : null };
+-    if (changed) {
++    if (changed || runtimeChanged) {
+       profileLoad?.abort.abort();
+       profileLoad = null;
+       window.__hostEvents = [];
+       ownerSettingsReady = !auth.dataOwnerId;
+       settingsChanged = true;
+       settingsMirror.sidebar = STATIC.sidebarSettings;
+-      settingsMirror.voiceInput = { settings: {}, history: [] };
++      updateVoiceSnapshot();
+       invalidateOwnerSnapshots();
+-      capabilitiesCache = new Map();
+       ghostsCache = [];
+       if (auth.dataOwnerId) void loadGhosts();
+     }
+@@ -135,7 +166,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+         load.promise = requestHost('/api/profile', null, 'POST', load.abort.signal).then(profile => {
+           if (profileLoad !== load) return;
+           settingsMirror.sidebar = load.sidebar ?? profile.sidebar ?? STATIC.sidebarSettings;
+-          settingsMirror.voiceInput = profile.voiceInput ?? settingsMirror.voiceInput;
++          updateVoiceSnapshot(load.voiceInput ?? profile.voiceInput);
+           ownerSettingsReady = true;
+           invalidateOwnerSnapshots();
+         }).catch(error => {
+@@ -188,7 +219,9 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     }
+     if (typeof body.error !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(body.error) || !message) return null;
+     const prefix = `[${body.error}]`;
+-    return Object.assign(new Error(message.startsWith(prefix) ? message : `${prefix} ${message}`), { code: body.error });
++    return Object.assign(new Error(message.startsWith(prefix) ? message : `${prefix} ${message}`), {
++      code: body.error, ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
++    });
+   }
+ 
+   async function requestHost(path, args, method = 'POST', signal) {
+@@ -213,6 +246,56 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+ 
+   const rpc = (path, args) => requestHost(`/api${path}`, args);
+   const hostChannels = createHostChannelHandlers(requestHost);
++
++  function validWebIpcResult(operation, value) {
++    switch (operation) {
++      case 'billing.listPaymentHistory': return Array.isArray(value?.records);
++      case 'billing.listPurchasedGiftCards': return Array.isArray(value?.cards);
++      case 'maker.listPiPackages':
++      case 'maker.mutatePiPackage': return typeof value?.available === 'boolean' && Array.isArray(value.packages);
++      case 'dialogueWorkspace.get':
++      case 'dialogueWorkspace.reset':
++      case 'buddyWorkspace.get':
++      case 'buddyWorkspace.reset': return typeof value?.directory === 'string';
++      case 'projectsRoot.get':
++      case 'projectsRoot.reset': return typeof value?.path === 'string';
++      case 'taskExportDirectory.get': return (value?.path === null || typeof value?.path === 'string')
++        && typeof value.exists === 'boolean' && typeof value.unreadable === 'boolean';
++      default: return true;
++    }
++  }
++
++  async function invokeWebIpc(operation, args = []) {
++    const owner = ownerStamp();
++    const runtime = boot.webIpcRuntime;
++    const { signal } = ownerRequests;
++    if (typeof owner.dataOwnerId !== 'string' || !owner.dataOwnerId.trim()) {
++      throw Object.assign(new Error('No active account'), { code: 'OWNER_CHANGED' });
++    }
++    if (typeof runtime !== 'string' || !runtime.trim()) {
++      throw Object.assign(new Error('Web IPC runtime unavailable'), { code: 'WEB_IPC_RUNTIME_STALE' });
++    }
++    const reply = await requestHost('/api/web-ipc', { version: 1, runtime, operation, owner, args }, 'POST', signal);
++    signal.throwIfAborted();
++    if (!sameOwner(owner, ownerStamp())) throw Object.assign(new Error('Account changed'), { code: 'OWNER_CHANGED' });
++    const result = reply && Object.prototype.hasOwnProperty.call(reply, 'result') ? reply.result : undefined;
++    if (!validWebIpcResult(operation, result)) {
++      throw Object.assign(new Error(`Invalid response for ${operation}`), { code: 'INVALID_HOST_RESPONSE' });
++    }
++    return result;
++  }
++
++  function openBrowserLink(url, allowHttp = false) {
++    if (typeof url !== 'string') return { success: false };
++    try {
++      const target = new URL(url);
++      if (target.protocol !== 'https:' && !(allowHttp && target.protocol === 'http:')) return { success: false };
++      return { success: Boolean(window.open(target.href, '_blank', 'noopener,noreferrer')) };
++    } catch {
++      return { success: false };
++    }
++  }
++
+   const webLogin = (step, body) => rpc(`/auth/web-login/${step}`, body);
+   let loginOperation = 0;
+   let loginPopup = null;
+@@ -352,8 +435,6 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     }),
+     pluginRuns: Object.freeze({ runs: [] }),
+     emptyList: Object.freeze([]),
+-    memorySettings: Object.freeze({ maker: true, claudeCode: true, codex: true, pi: true }),
+-    gitSafetyOff: Object.freeze({ mode: 'off' }),
+     claimDenied: Object.freeze({ claimed: false }),
+     emptyOverrides: Object.freeze({}),
+     emptyRecord: Object.freeze({}),
+@@ -365,7 +446,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+       disabledControlDeviceIds: Object.freeze([]), unresponsiveDeviceIds: Object.freeze([]),
+     }),
+     voiceNotReady: Object.freeze({
+-      ok: false, serviceMode: Object.freeze({}), provider: 'openai-realtime-whisper',
++      ok: false, serviceMode: 'byok', provider: 'openai-realtime-whisper',
+       providerModel: '', auth: 'api-key', settingsTab: 'api-keys', error: 'not_available_on_host',
+     }),
+     rightSidebarTabs: Object.freeze({ tabs: Object.freeze([]), activeTabId: null }),
+@@ -378,22 +459,6 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     localCliDetections: Object.freeze({ detections: Object.freeze([]) }),
+     llamaCppStatus: Object.freeze({ installed: false, supported: false, running: false, models: Object.freeze([]) }),
+     localModelStatus: Object.freeze({ runtime: 'ollama', kind: 'not-installed', appInstalled: false }),
+-    creditUsage: Object.freeze({
+-      available: '0',
+-      plan: Object.freeze({ remaining: '0', used: null, total: null }),
+-      purchased: Object.freeze({ remaining: '0', used: null, total: null }),
+-      promotional: Object.freeze({ remaining: '0', used: null, total: null }),
+-      promotionalGrants: Object.freeze([]),
+-      promotionalGrantsComplete: true,
+-      promotionalGrantConsistency: 'OBSERVED',
+-      ledgerUpdatedAt: null,
+-      scale: 9,
+-      observedAt: '2026-11-06T00:00:00.000Z',
+-    }),
+-    billingOrders: Object.freeze({ orders: Object.freeze([]), nextCursor: null }),
+-    billingSubscription: Object.freeze({ subscription: null }),
+-    billingCatalog: Object.freeze({ products: Object.freeze([]), plans: Object.freeze([]) }),
+-    billingBalance: Object.freeze({ available: '0' }),
+     deviceLinkDevices: Object.freeze({ devices: Object.freeze([]) }),
+     deviceLinkPeerLinks: Object.freeze({ links: Object.freeze([]), relayRttMs: null }),
+     deviceLinkWolStatus: Object.freeze({
+@@ -402,27 +467,6 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+       outdatedProxyDeviceIds: Object.freeze([]),
+     }),
+     remoteSshHosts: Object.freeze({ hosts: Object.freeze([]) }),
+-    usageHistory: Object.freeze({
+-      generatedAt: Date.now(),
+-      todayKey: '2026-11-06',
+-      estimatesPending: false,
+-      days: Object.freeze([]),
+-      modelDaily: Object.freeze([]),
+-      models: Object.freeze([]),
+-      streak: Object.freeze({ current: 0, longest: 0 }),
+-      totals: Object.freeze({
+-        today: Object.freeze({ currency: 'CNY', amount: 0, text: '¥0.00' }),
+-        last30Days: Object.freeze({ currency: 'CNY', amount: 0, text: '¥0.00' }),
+-        last30DaysWithEstimatedValue: Object.freeze({ currency: 'CNY', amount: 0, text: '¥0.00' }),
+-        last30DaysEstimatedValue: Object.freeze({ currency: 'CNY', amount: 0, text: '¥0.00' }),
+-        todayTokens: 0,
+-        last30DaysTokens: 0,
+-      }),
+-      anomaly: Object.freeze({ isAnomalous: false, trailing7DayAvg: null }),
+-      devices: Object.freeze([]),
+-      taskDaily: Object.freeze([]),
+-      tasks: Object.freeze([]),
+-    }),
+     mediaStorageStats: Object.freeze({
+       success: true,
+       blobs: Object.freeze({ totalCount: 0, totalBytes: 0, cacheCount: 0, cacheBytes: 0 }),
+@@ -433,14 +477,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+       }),
+       deadDirs: Object.freeze([]),
+     }),
+-    piKernelState: Object.freeze({
+-      currentVersion: null,
+-      restartRequired: false,
+-      official: Object.freeze({ release: null, checkedAt: null, error: false }),
+-      upstream: Object.freeze({ release: null, checkedAt: null, error: false }),
+-      operation: null,
++    wechatChannel: Object.freeze({ version: 1, workingDir: null, workingDirAvailable: false, companionBotId: null }),
++    deniedPermission: Object.freeze({ ok: true, status: 'denied' }),
++    voiceModel: Object.freeze({ supported: false, modelState: 'missing', downloadedBytes: 0, totalBytes: 0 }),
++    computerStatus: Object.freeze({
++      installed: false, executablePath: null, version: null, daemonRunning: false, installCommand: '', docsUrl: '',
+     }),
+-    voiceModelSelection: Object.freeze({ serviceMode: null, asrProvider: null, refinerProvider: null, refinerModel: null }),
+     appShortcuts: Object.freeze({ overrides: Object.freeze({}), platform: 'linux', globalFailures: Object.freeze([]) }),
+   });
+ 
+@@ -462,7 +504,72 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     };
+   }
+ 
++  let agentsRequest;
++  let capabilitiesCache = new Map();
++  function invalidateAgents() {
++    agentsRequest = undefined;
++    capabilitiesCache = new Map();
++  }
++  function registeredAgents() {
++    if (!agentsRequest) {
++      const { signal } = ownerRequests;
++      const request = hostChannels['maker.listAvailableAgents']().then(agents => {
++        signal.throwIfAborted();
++        if (!Array.isArray(agents)) throw new Error('Invalid agent roster');
++        return agents;
++      }).catch(error => {
++        if (agentsRequest === request) agentsRequest = undefined;
++        throw error;
++      });
++      agentsRequest = request;
++    }
++    return agentsRequest;
++  }
++  async function loadCapabilities(kind) {
++    const { signal } = ownerRequests;
++    const agents = await registeredAgents();
++    signal.throwIfAborted();
++    if (!agents.includes(kind)) {
++      throw Object.assign(new Error('[AGENT_NOT_REGISTERED] Agent is not registered'), { code: 'AGENT_NOT_REGISTERED' });
++    }
++    const result = await hostChannels['maker.getCapabilities']([kind]);
++    signal.throwIfAborted();
++    return result;
++  }
++  function workLouderState() {
++    return Object.fromEntries(WORKLOUDER_MODELS.map(model => [model, {
++      connectionStatus: 'unavailable', connectionReason: 'sdk-unavailable', devicePresent: false,
++      device: { ...WORKLOUDER_CODEX_EMPTY_DEVICE_STATE }, settings: createWorkLouderCodexDefaultSettings(model),
++      agentSlotCount: WORKLOUDER_CODEX_AGENT_SLOT_COUNT, taskOptions: [],
++      agentSlots: Array.from({ length: WORKLOUDER_CODEX_AGENT_SLOT_COUNT }, (_, slot) => ({ slot, sessionId: null, title: null, action: null })),
++    }]));
++  }
++  function gamepadState() {
++    return Object.fromEntries(GAMEPAD_FAMILIES.map(family => [family, {
++      connectionStatus: 'unavailable', devicePresent: false, deviceName: null,
++      device: emptyGamepadDevice(family), settings: createXboxGamepadDefaultSettings(),
++    }]));
++  }
++  function voicePermissions() {
++    return { microphone: STATIC.deniedPermission, inputMonitoring: STATIC.deniedPermission, accessibility: STATIC.deniedPermission };
++  }
++  function computerUnavailable() {
++    return { ok: false, stdout: '', stderr: 'unsupported_in_web', status: STATIC.computerStatus };
++  }
++
++  function webIpcRoute(operation) {
++    return args => {
++      const reply = invokeWebIpc(operation, webIpcArgs(operation, args));
++      if (operation !== 'billing.openSubscriptionPortal') return reply;
++      return reply.then(result => openBrowserLink(result?.url), () => ({ success: false }));
++    };
++  }
++
+   const routes = {
++    ...hostChannels,
++    ...Object.fromEntries(WEB_IPC_OPERATIONS.map(operation => [operation, webIpcRoute(operation)])),
++    'openExternal': ([url]) => openBrowserLink(url, true),
++    'billing.openPaymentRedirect': ([input]) => openBrowserLink(input?.url),
+     'getFilePath': () => '',
+     'workerPrefsOwnerScopeKey': ([ownerId]) => {
+       if (typeof ownerId !== 'string' || !ownerId || ownerId.length > 256) throw new Error('Invalid owner id');
+@@ -473,10 +580,9 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+         return unsupported('maker.openSessionInNewWindow');
+       }
+       const url = new URL(location.href);
+-      url.hash = `/cc-agent/${encodeURIComponent(sessionId)}`;
++      url.hash = sessionId.startsWith('/bots/groups/') ? sessionId : `/cc-agent/${encodeURIComponent(sessionId)}`;
+       window.open(url.href, '_blank', 'noopener,noreferrer');
+     },
+-    ...hostChannels,
+     'hostConnection.retry': () => eventConnection?.reconnect(),
+     'logToMain': (args) => {
+       const [, scope, message] = args ?? [];
+@@ -485,18 +591,27 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     },
+     'reportStartupGateStall': () => undefined,
+     'voiceInput.getDataSnapshot': () => settingsMirror.voiceInput,
++    'voiceInput.migrateLegacyRendererData': () => { throw unsupportedHostChannel('voiceInput.migrateLegacyRendererData'); },
++    'voiceInput.recordHistory': () => { throw unsupportedHostChannel('voiceInput.recordHistory'); },
++    'voiceInput.updateHistoryEntry': () => { throw unsupportedHostChannel('voiceInput.updateHistoryEntry'); },
++    'voiceInput.deleteHistoryEntry': () => { throw unsupportedHostChannel('voiceInput.deleteHistoryEntry'); },
+     'maker.send': async (args) => {
+       const [sessionId, message, createOpts] = args ?? [];
+       const prompt = typeof message === 'string' ? message : (message?.content ?? '');
++      const { signal } = ownerRequests;
++      const agentKind = createOpts?.agentKind ?? (await registeredAgents())[0];
++      signal.throwIfAborted();
++      if (!agentKind) return { accepted: false, reason: 'AGENT_NOT_REGISTERED' };
+       const body = {
+         prompt: typeof prompt === 'string' ? prompt : JSON.stringify(prompt),
+         sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+         workDir: createOpts?.workingDir,
+         model: createOpts?.model,
+-        agentKind: createOpts?.agentKind ?? 'claude-code',
++        agentKind,
+       };
+       const headers = { 'content-type': 'application/json' };
+-        const response = await fetch(withBase('/chat'), {
++      const response = await fetch(withBase('/chat'), {
++        signal,
+         method: 'POST',
+         headers,
+         body: JSON.stringify(body),
+@@ -522,7 +637,9 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+             try { emit('maker.onEvent', JSON.parse(payload)); } catch { }
+           }
+         }
+-      })();
++      })().catch(error => {
++        if (!signal.aborted) console.error('[cindy-web] chat stream failed', error);
++      });
+       return { accepted: true };
+     },
+     'providerShare.command': (args) => {
+@@ -543,13 +660,15 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+         }
+       }
+     },
++    'providerShare.readReceivedNotes': () => STATIC.emptyRecord,
++    'maker.listAvailableAgents': registeredAgents,
+     'maker.getCapabilities': (args) => {
+       const key = String(args?.[0] ?? '');
+       const cache = capabilitiesCache;
+       if (!cache.has(key)) {
+         cache.set(
+           key,
+-          hostChannels['maker.getCapabilities']([key]).catch(error => {
++          loadCapabilities(key).catch(error => {
+             cache.delete(key);
+             throw error;
+           }),
+@@ -594,7 +713,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+         thinking,
+       });
+     },
+-    'maker.setEffort': (args) => rpc('/sessions/set-effort', { sessionId: args?.[0], effort: args?.[1] }),
++    'maker.setEffort': ([sessionId, effort, options]) => rpc('/sessions/set-effort', { sessionId, effort, options }),
+     'maker.setFastMode': (args) => rpc('/sessions/set-fast-mode', { sessionId: args?.[0], fastMode: args?.[1] }),
+     'maker.setPlanMode': (args) => rpc('/sessions/set-plan-mode', { sessionId: args?.[0], enabled: args?.[1] }),
+     'maker.setThinkingEnabled': (args) => rpc('/sessions/set-thinking-enabled', { sessionId: args?.[0], enabled: args?.[1] }),
+@@ -614,23 +733,30 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+       canInitialize: false,
+       profileOrigin: 'existing',
+     }),
+-    'maker.syncModelVisibility': () => undefined,
+     'ghosts.listPickerModels': () => STATIC.emptyList,
+-    'maker.memoryGetSettings': () => STATIC.memorySettings,
+-    'maker.memoryGetSettingsState': () => ({ ...STATIC.memorySettings, isCustomized: false, customizedKeys: [], defaults: STATIC.memorySettings }),
+-    'maker.memoryGet': () => ({ enabled: true, source: 'host-runtime' }),
+-    'maker.memorySet': () => unsupported('maker.memorySet'),
++    'maker.memoryTidyStatus': () => ({
++      cadence: 'off', isCustomCadence: false, running: false, lastRunAt: null, lastOutcome: null,
++      lastSummary: null, lastTouchedBots: [], nextEligibleAt: null,
++    }),
+     'maker.memoryReset': () => unsupported('maker.memoryReset'),
+-    'maker.makerMemorySetEnabled': () => unsupported('maker.makerMemorySetEnabled'),
+     'maker.makerMemoryReset': () => unsupported('maker.makerMemoryReset'),
+-    'maker.memoryPreserveLegacyMakerDisabled': () => STATIC.memorySettings,
+     'voiceInput.getReadinessCached': () => STATIC.voiceNotReady,
+-    'voiceInput.getMicrophonePermissionCached': () => ({ granted: false, state: 'unsupported' }),
+-    'voiceInput.getSystemPermissionsCached': () => ({ microphone: 'unsupported' }),
++    'voiceInput.getMicrophonePermissionCached': () => STATIC.deniedPermission,
++    'voiceInput.getSystemPermissionsCached': voicePermissions,
++    'voiceInput.getSystemPermissions': voicePermissions,
+     'voiceInput.getReadiness': () => STATIC.voiceNotReady,
+-    'voiceInput.getHistory': () => STATIC.emptyList,
+-    'voiceInput.getHistoryForRefinement': () => STATIC.emptyList,
+-    'voiceInput.getModelSelection': () => STATIC.voiceModelSelection,
++    'voiceInput.getHistory': ([limit]) => settingsMirror.voiceInput.history.slice(0, Number.isInteger(limit) && limit > 0 ? limit : undefined),
++    'voiceInput.getHistoryForRefinement': () => settingsMirror.voiceInput.history.slice(),
++    'voiceInput.speakerFilter.getStatus': () => ({ ...STATIC.voiceModel, enrolled: false }),
++    'voiceInput.localAsr.getStatus': () => STATIC.voiceModel,
++    'voiceInput.getModelSelection': () => ({
++      selection: {
++        serviceMode: STATIC.voiceNotReady.serviceMode, serviceModeConfigured: false,
++        asrProvider: STATIC.voiceNotReady.provider, asrProviderChain: [STATIC.voiceNotReady.provider], asrProviderChainSource: 'default',
++        refinerProvider: 'codex-gpt-5.4-mini', refinerProviderChain: ['codex-gpt-5.4-mini'], refinerProviderChainSource: 'default', configPath: '',
++      },
++      asrProfiles: [], refinerProfiles: [], readiness: STATIC.voiceNotReady, customAsrApiKeyConfigured: false,
++    }),
+     'accessibilitySupport.getSync': () => false,
+     'ghosts.unreadSync': () => STATIC.ghostsUnread,
+     'ghosts.recentUsageSync': () => STATIC.ghostRecentUsage,
+@@ -638,7 +764,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'ghosts.markUsed': () => undefined,
+     'voiceInput.cancel': () => undefined,
+     'rightSidebarWindow.setContext': () => undefined,
+-    'notificationSetDesktopEnabled': () => undefined,
++    'notificationSetDesktopEnabled': () => ({ ok: true }),
+     'takePendingDeepLink': () => null,
+     'safeStorageRead': () => null,
+     'providerGroup.command': (args) => {
+@@ -652,7 +778,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     },
+     'maker.listBotGroups': () => STATIC.botGroupsEmpty,
+     'maker.botGroupOutbox': () => STATIC.emptyList,
+-    'maker.schedule.listSidebarIndexRuns': () => STATIC.emptyList,
++    'maker.schedule.listTemplates': () => STATIC.emptyList,
+     'deviceLink.getState': () => STATIC.deviceLinkState,
+     'deviceLink.listDevices': () => STATIC.deviceLinkDevices,
+     'deviceLink.getPeerLinks': () => STATIC.deviceLinkPeerLinks,
+@@ -660,9 +786,13 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'deviceLink.mirrorCache.getSessionList': () => STATIC.emptyList,
+     'deviceLink.mirrorCache.putSessionList': () => undefined,
+     'localDb.sessions.setPinnedCardSummaries': () => undefined,
+-    'localDb.bots.workbench.followScopes': () => STATIC.emptyList,
+-    'sharedTask.account': () => STATIC.emptyList,
+-    'sharedTask.host': () => null,
++    'localDb.orcaWorkflows.getByWorkerSession': () => null,
++    'sharedTask.account': ([request]) => {
++      if (request?.action === 'owned' || request?.action === 'list') return STATIC.emptyList;
++      if (request?.action === 'settings' && request.guestDelegation === undefined) return { guestDelegation: false };
++      return unsupported('sharedTask.account');
++    },
++    'sharedTask.host': ([request]) => request?.action === 'state' ? { available: false } : unsupported('sharedTask.host'),
+     'localDb.sessionImport.scan': () => ({
+       candidates: STATIC.emptyList,
+       hiddenCounts: { cindy: 0, temp: 0, internal: 0, imported: 0 },
+@@ -672,10 +802,6 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     }),
+     'localDb.sessionImport.start': () => unsupported('localDb.sessionImport.start'),
+     'localDb.sessionImport.status': () => null,
+-    'localDb.sessionImport.cancel': () => null,
+-    'localDb.sessionImport.relocate': () => null,
+-    'maker.gitSafetyGet': () => STATIC.gitSafetyOff,
+-    'maker.gitSafetySet': () => unsupported('maker.gitSafetySet'),
+     'localDb.ensureReady': () => ({ ready: true }),
+     'authEnterLocal': () => unsupported('authEnterLocal'),
+     'authExitLocal': () => routes['authInitialize'](),
+@@ -721,18 +847,16 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+         settingsMirror.analytics?.analyticsEnabled === true,
+       analyticsEnabledCustomized: false,
+     }),
+-    'voiceInput.setGlobalShortcut': () => ({ ok: false }),
++    'voiceInput.setGlobalShortcut': ([shortcut]) => shortcut === null ? { ok: true } : {
++      ok: false, error: 'Global shortcuts are unavailable in browser mode', errorCode: 'unavailable',
++    },
+     'worktreeListAll': () => STATIC.emptyList,
+-    'localDb.bots.list': () => STATIC.emptyList,
+-    'localDb.bots.getModelChainSettings': () => ({ chain: [] }),
+-    'maker.silentEncryptedRetryGet': () => ({ enabled: true }),
+-    'maker.chatEmbeddingGet': () => ({ enabled: false }),
+     'maker.lspModeGet': () => ({ enabled: false }),
+     'rsbBrowserBridge.snapshot': () => ({ tabs: [], activeTabId: null }),
+     'localDb.maintenance.getStartupProgress': () => null,
+     'legacyMigration.getState': () => ({ status: 'none' }),
+     'getUpdateStatus': () => ({ status: 'idle' }),
+-    'checkAppUpdate': () => ({ hasUpdate: false }),
++    'checkAppUpdate': () => ({ hasUpdate: false, action: 'none' }),
+     'modelFavoritesHost.ready': () => undefined,
+     'modelFavoritesHost.changed': () => () => {},
+     'gitContext.listAllPrRefs': () => [],
+@@ -790,6 +914,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+       emit('sidebarSettings.onHiddenMainViewGhostIdsChanged', ids, ownerStamp());
+       return ids;
+     },
++    'appShortcuts.setRecording': () => undefined,
+     'appShortcuts.getState': () => settingsMirror.appShortcuts,
+     'appShortcuts.setOverride': async (args) => {
+       settingsMirror.appShortcuts = await rpc('/settings/shortcuts/set', { op: 'set', id: args?.[0], combo: args?.[1] ?? null });
+@@ -813,32 +938,38 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'syncDesktopCcPrefs': () => undefined,
+     'syncNewMakerDraft': () => undefined,
+     'syncProviderModelMemory': () => undefined,
+-    'setClassicalReplyStyle': () => undefined,
+-    'setApplicationMenuLocale': () => undefined,
++    'setClassicalReplyStyle': () => ({ ok: true }),
++    'setApplicationMenuLocale': () => ({ ok: true }),
++    'localDb.sessions.update': ([sessionId, patch]) => {
++      if (patch?.deleteTarget === undefined) return hostChannels['localDb.sessions.update']([sessionId, patch]);
++      const { deleteTarget, ...fields } = patch;
++      return rpc('/sessions/update', { sessionId, patch: fields, deleteTarget });
++    },
+     'localDb.sessions.delete': (args) => rpc('/sessions/delete', { sessionId: args?.[0] }),
+     'localDb.sessions.messages': async (args) => rpc('/sessions/messages', args),
+     'localDb.rightSidebarTabs.list': () => STATIC.rightSidebarTabs,
+     'localDb.messages.workDetails': (args) => rpc('/messages/work-details', { sessionId: args?.[0], ref: args?.[1], after: args?.[2]?.after ?? null }),
+     'voiceConversation.publishCallStatus': () => undefined,
+     'voiceConversation.callStatus': () => null,
+-    'voiceInput.prewarm': () => undefined,
++    'voiceConversation.models': () => STATIC.emptyList,
++    'voiceConversation.realtimeModels': () => STATIC.emptyList,
++    'voiceInput.prewarm': () => ({ ok: true }),
+     'voiceInput.consumeShortcutRecoveryFailure': () => ({ failed: false }),
+-    'maker.schedule.list': () => STATIC.emptyList,
+-    'maker.schedule.getRuntimeState': () => ({ state: 'idle', activeRunCount: 0 }),
+-    'maker.browser.status': () => ({ running: false, available: false }),
+-    'browserBackend.getState': () => ({ mode: 'none', backend: 'none' }),
+-    'browserBackend.getHealth': () => ({ ready: false }),
++    'maker.browser.status': () => ({ detected: false, browserKind: null, executablePath: null }),
++    'browserBackend.getState': () => ({ active: 'external', systemDefault: 'external', isOverride: false, useRealProfile: false }),
++    'browserBackend.getHealth': () => ({ active: 'external', status: 'error', canRecover: false, reason: 'host-unavailable' }),
+     'browserBackend.setKind': () => unsupported('browserBackend.setKind'),
+     'browserBackend.setUseRealProfile': () => unsupported('browserBackend.setUseRealProfile'),
+     'browserBackend.recover': () => unsupported('browserBackend.recover'),
+-    'browserBackend.probeSourceRead': () => ({ ok: false }),
+-    'maker.computer.status': () => ({ available: false, running: false, error: null, permissions: {} }),
+-    'maker.computer.restart': () => undefined,
+-    'maker.computer.checkUpdate': () => ({ updateAvailable: false }),
+-    'maker.computer.installDriver': () => ({ ok: false }),
+-    'maker.computer.updateDriver': () => ({ ok: false }),
+-    'maker.computer.cancelPermissionGrant': () => undefined,
+-    'maker.computer.grantPermissions': () => ({ ok: false }),
++    'browserBackend.probeSourceRead': () => ({ readable: false }),
++    'maker.computer.status': () => STATIC.computerStatus,
++    'maker.computer.checkUpdate': () => ({
++      currentVersion: null, latestVersion: null, updateAvailable: false, updating: false, checkStatus: 'error',
++    }),
++    'maker.computer.installDriver': computerUnavailable,
++    'maker.computer.updateDriver': computerUnavailable,
++    'maker.computer.cancelPermissionGrant': () => ({ cancelled: false }),
++    'maker.computer.grantPermissions': computerUnavailable,
+     'maker.android.getConfig': () => ({
+       value: { defaultDeviceSerial: null, adbPathOverride: null },
+       defaults: { defaultDeviceSerial: null, adbPathOverride: null },
+@@ -862,17 +993,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+       configured: false,
+       running: false,
+     }),
+-    'maker.plugins.getState': () => ({ activePlugins: [], effectiveEnabled: false }),
+-    'maker.plugins.list': () => STATIC.emptyList,
+-    'maker.plugins.setEnabled': () => unsupported('maker.plugins.setEnabled'),
+-    'maker.plugins.setProjectEnabled': () => unsupported('maker.plugins.setProjectEnabled'),
+-    'maker.plugins.clearEnabled': () => unsupported('maker.plugins.clearEnabled'),
+-    'maker.plugins.clearProjectEnabled': () => unsupported('maker.plugins.clearProjectEnabled'),
+-    'billing.getBalance': () => STATIC.billingBalance,
+-    'billing.getCreditUsage': () => STATIC.creditUsage,
+-    'billing.getCatalog': () => STATIC.billingCatalog,
+-    'billing.listOrders': () => STATIC.billingOrders,
+-    'billing.getCurrentSubscription': () => STATIC.billingSubscription,
++    'terminal.getDefaultShellPref': () => rpc('/terminal/get-default-shell-pref', {}),
++    'terminal.listAvailableShells': () => rpc('/terminal/list-available-shells', {}),
+     'authListAccounts': () => accountSwitcherSnapshot(),
+     'authSyncAccounts': () => accountSwitcherSnapshot(),
+     'authSwitchAccount': () => unsupported('authSwitchAccount'),
+@@ -894,53 +1016,66 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     },
+     'profileChooseAvatar': () => ({ canceled: true }),
+     'profileUpdate': () => unsupported('profileUpdate'),
++    'windowBehavior.getLoginItem': () => ({ available: false, unavailableReason: 'platform', enabled: false, requiresApproval: false }),
++    'windowBehavior.getMenubarState': () => ({ available: false, enabled: false }),
++    'windowBehavior.getAwayGuardState': () => ({ available: false, enabled: false, delaySeconds: null, permission: 'unknown' }),
+     'windowBehavior.getLinuxCloseBehavior': () => 'minimize',
+     'sidebarSettings.getProjectOrder': () => STATIC.emptyList,
+     'workLouderCodex.publishTasks': () => undefined,
+-    'notificationClearSessionAttention': () => undefined,
++    'notificationClearSessionAttention': hostChannels['notification.clearSessionAttention'],
++    'notificationMarkSessionUnread': hostChannels['notification.markSessionUnread'],
++    'notificationListManualUnread': hostChannels['notification.listManualUnread'],
+     'notificationMarkSessionAttention': () => undefined,
+     'notificationShowSessionEvent': () => undefined,
+     'maker.autoTitle': (args) => rpc('/sessions/auto-title', args?.[0] ?? {}),
+     'notificationSetAppAttentionCount': () => undefined,
+     'menubarSetDeviceIconPrefs': () => undefined,
+-    'localDb.orcaWorkflows.getCollaborationSettings': () => ({ enabled: false }),
+-    'maker.agentResourceSettingsGet': () => ({ maxProcesses: 4, memoryLimitMb: 4096 }),
+     'remoteSsh.list': () => STATIC.remoteSshHosts,
++    'remoteSsh.listLocalKeys': () => ({ keys: [] }),
+     'remoteSsh.ccMgrListPendingUpgrades': () => STATIC.emptyList,
+-    'localDb.databaseSizeWarning.getSettings': () => ({ enabled: false, warningThresholdMb: 1024 }),
+-    'localDb.databaseSizeWarning.getStatus': () => ({ status: 'normal', sizeMb: 10, databaseBytes: 0 }),
+-    'localDb.databaseSizeWarning.measure': () => ({ databaseBytes: 0 }),
+-    'localThemes.list': () => [],
+-    'workLouderCodex.getState': () => ({ available: false, connected: false, tasks: [] }),
+-    'workLouderCodex.probe': () => ({ available: false, connected: false }),
++    'sshAccess.read': () => ({
++      supported: false, remoteControlEnabled: false, setting: false, defaultSetting: false, customized: false,
++      cloudGuest: false, enabled: false, blocked: null, endpoint: null, devices: [], manualKeys: [],
++      recordUnreadable: false, lastSessionCleanup: null, endsDeviceSessions: false,
++    }),
++    'sshDeviceHosts.read': () => STATIC.emptyList,
++    'localThemes.list': () => STATIC.localThemes,
++    'workLouderCodex.getState': workLouderState,
++    'workLouderCodex.probe': workLouderState,
+     'workLouderCodex.setEnabled': () => unsupported('workLouderCodex.setEnabled'),
+-    'xboxGamepad.getState': () => ({ available: false, connected: false }),
+-    'xboxGamepad.probe': () => ({ available: false, connected: false }),
++    'xboxGamepad.getState': gamepadState,
++    'xboxGamepad.probe': gamepadState,
+     'xboxGamepad.setEnabled': () => unsupported('xboxGamepad.setEnabled'),
+-    'selfHostedRelay.command': () => ({ ok: false, unsupported: true }),
+-    'dialogueWorkspace.get': () => ({ path: null }),
+-    'dialogueWorkspace.set': () => unsupported('dialogueWorkspace.set'),
+-    'projectsRoot.get': () => ({ path: null }),
+-    'projectsRoot.set': () => unsupported('projectsRoot.set'),
++    'selfHostedRelay.command': () => unsupported('selfHostedRelay.command'),
++    'remotePrecreatedWorktreeLedger.list': () => ({ records: [], storageReadable: false }),
++    'taskManagement.read': () => ({ enabled: false, days: 30 }),
++    'worktreeGetAutoCleanupPolicy': () => ({ enabled: false, idleDays: 14, deleteMergedBranches: false, customized: false }),
+     'worktreeRecycle.list': () => [],
+     'worktreeRecycle.clean': () => unsupported('worktreeRecycle.clean'),
+     'worktreeRecycle.restore': () => unsupported('worktreeRecycle.restore'),
+-    'getAutoUpdateSettings': () => ({ autoUpdate: false, channel: 'stable' }),
++    'getAutoUpdateSettings': () => ({
++      autoRelaunchOnIdle: false, autoUpdateWindow: null, isCustomized: false, scheduledRelaunch: null,
++      defaultAutoRelaunchOnIdle: false, defaultAutoUpdateWindow: null, unattendedInstallSupported: false,
++    }),
+     'setAutoUpdateSettings': () => unsupported('setAutoUpdateSettings'),
+-    'ccSetDebugNet': () => undefined,
+-    'getLogUploadSettings': () => ({ enabled: false }),
++    'getLogUploadSettings': () => ({
++      targetConfigured: false, privacyConsentAccepted: settingsMirror.analytics?.privacyConsentAccepted === true,
++      crashAutoUploadEnabled: false, crashAutoUploadCustomized: false, autoDiagnosticsDefaultEnabled: false,
++      autoDiagnosticsDefaultSource: 'stable', manualUploadAvailable: false, manualUploadConsentRequired: false,
++    }),
++    'getStructuredDiagnosticsStatus': () => null,
+     'setLogUploadSettings': () => unsupported('setLogUploadSettings'),
+     'worktreeRecycle.empty': () => unsupported('worktreeRecycle.empty'),
+     'remoteSsh.listHosts': () => [],
+     'localDb.maintenance.getLastResult': () => null,
+-    'localDb.maintenance.chooseBackupDirectory': () => ({ canceled: true }),
++    'localDb.maintenance.chooseBackupDirectory': () => ({ selected: false }),
+     'cindyMediaStorage.reportDraftUrls': () => undefined,
+     'mainConfirmation.notifyReady': () => undefined,
+-    'localDb.maintenance.scan': () => ({ sessions: 0, messages: 0, estimatedBytes: 0 }),
++    'localDb.maintenance.scan': () => Promise.reject(unsupportedHostChannel('localDb.maintenance.scan')),
+     'localDb.maintenance.schedule': () => unsupported('localDb.maintenance.schedule'),
+     'localDb.maintenance.openLastBackupDirectory': () => unsupported('localDb.maintenance.openLastBackupDirectory'),
+     'cindyMediaStorage.stats': () => STATIC.mediaStorageStats,
+-    'cindyMediaStorage.scan': () => ({ totalCount: 0, totalBytes: 0, candidateCount: 0, candidateBytes: 0 }),
++    'cindyMediaStorage.scan': () => ({ success: false, error: 'unsupported_in_web' }),
+     'cindyMediaStorage.cleanup': () => unsupported('cindyMediaStorage.cleanup'),
+     'cindyMediaStorage.reconcile': () => unsupported('cindyMediaStorage.reconcile'),
+     'cindyMediaStorage.openLegacyImagesDir': () => unsupported('cindyMediaStorage.openLegacyImagesDir'),
+@@ -954,16 +1089,24 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'agentIsland.setVisibleSession': () => undefined,
+     'pluginContributions.reviewUpdates': () => STATIC.emptyList,
+     'pluginMarket.snapshot': () => STATIC.pluginMarketSnapshot,
++    'pluginMarket.lookup': () => STATIC.pluginMarketSnapshot,
++    'pluginMarket.recommendations': () => STATIC.emptyList,
++    'pluginMarket.query': () => ({ ...STATIC.pluginMarketSnapshot, nextCursor: null, counts: null }),
++    'skillhub.scan': () => ({ success: true, skills: [], sources: [], pendingCleanups: [], learnSkillEnabled: false }),
++    'hookControl.get': () => ({ hook: null }),
++    'botImConnection.list': () => ({ connections: [] }),
++    'botImConnection.getPersonalReplyTarget': ([input]) => ({ channel: input?.channel ?? '', companionBotId: null }),
++    'botImConnection.getPersonalChannel': ([input]) => ({ channel: input?.channel ?? '', projectDir: null, companionBotId: null, projects: [] }),
+     'ghosts.workdirPrefsSync': () => STATIC.workdirPrefs,
+     'ghosts.workdirPrefs': () => STATIC.workdirPrefs,
+     'worktreeRestoreStatus': () => ({}),
+     'feishuBot.getState': () => ({
+       service: 'feishu',
+-      appId: '',
+-      appSecret: '',
++      appId: null,
++      appSecret: null,
+       status: 'idle',
+-      errorMessage: null,
+-      hasSavedCreds: false,
++      error: null,
++      hasSecret: false,
+       ownerOpenId: null,
+       lifecycleAnnouncement: true,
+     }),
+@@ -971,13 +1114,13 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'feishuBot.clear': () => unsupported('feishuBot.clear'),
+     'feishuBot.reconnect': () => unsupported('feishuBot.reconnect'),
+     'feishuBot.setLifecycleAnnouncement': () => unsupported('feishuBot.setLifecycleAnnouncement'),
+-    'feishuBot.registrationBegin': () => ({ success: false }),
++    'feishuBot.registrationBegin': () => ({ ok: false, error: 'unsupported_in_web' }),
+     'feishuBot.registrationCancel': () => undefined,
+     'dingtalkBot.getState': () => ({ appKey: null, hasSecret: false, ownerUserId: null, status: { kind: 'idle' } }),
+     'dingtalkBot.save': () => unsupported('dingtalkBot.save'),
+     'dingtalkBot.reconnect': () => unsupported('dingtalkBot.reconnect'),
+     'dingtalkBot.clear': () => unsupported('dingtalkBot.clear'),
+-    'discordBot.getStatus': () => ({ status: { kind: 'idle' }, ownerUserId: '', lifecycleAnnouncement: true }),
++    'discordBot.getStatus': () => ({ status: { kind: 'idle' }, ownerUserId: null, lifecycleAnnouncement: true }),
+     'discordBot.setConfig': () => unsupported('discordBot.setConfig'),
+     'discordBot.reconnect': () => unsupported('discordBot.reconnect'),
+     'discordBot.disconnect': () => unsupported('discordBot.disconnect'),
+@@ -985,39 +1128,35 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'discordBot.listChannels': () => ({ status: { kind: 'idle' }, guilds: [] }),
+     'discordBot.getChannelAccess': () => ({ channels: [] }),
+     'discordBot.setChannelAccess': () => unsupported('discordBot.setChannelAccess'),
+-    'telegramBot.getStatus': () => ({ status: { kind: 'idle' }, ownerUserId: '', botUsername: null }),
++    'telegramBot.getStatus': () => ({ status: { kind: 'idle' }, ownerUserId: null, botUsername: null }),
+     'telegramBot.setConfig': () => unsupported('telegramBot.setConfig'),
+     'telegramBot.disconnect': () => unsupported('telegramBot.disconnect'),
+     'telegramBot.setOnline': () => unsupported('telegramBot.setOnline'),
+-    'wecomBot.getStatus': () => ({ status: { kind: 'idle' }, botId: '', ownerUserId: '' }),
++    'wecomBot.getStatus': () => ({ status: { kind: 'idle' }, botId: null, ownerUserId: null }),
+     'wecomBot.setConfig': () => unsupported('wecomBot.setConfig'),
+     'wecomBot.reconnect': () => unsupported('wecomBot.reconnect'),
+     'wecomBot.disconnect': () => unsupported('wecomBot.disconnect'),
+-    'wechatBot.getState': () => ({ status: 'idle', botAccount: null, loginQrCode: null }),
+-    'wechatBot.getChannelSettings': () => ({ defaultAgentKind: 'claude-code', defaultModel: '', defaultWorkingDir: null, companionBotId: null }),
+-    'wechatBot.authorize': () => ({ success: false }),
+-    'wechatBot.cancelAuthorization': () => undefined,
++    'wechatBot.getState': () => ({ phase: 'disconnected', bound: false, queuedTasks: 0 }),
++    'wechatBot.getChannelSettings': () => STATIC.wechatChannel,
++    'wechatBot.authorize': () => unsupported('wechatBot.authorize'),
++    'wechatBot.cancelAuthorization': () => ({ ok: true }),
+     'wechatBot.unbind': () => unsupported('wechatBot.unbind'),
+-    'wechatBot.chooseWorkingDirectory': () => undefined,
++    'wechatBot.chooseWorkingDirectory': () => ({ canceled: true, state: STATIC.wechatChannel }),
+     'wechatBot.resetWorkingDirectory': () => unsupported('wechatBot.resetWorkingDirectory'),
+     'wechatBot.setCompanion': () => unsupported('wechatBot.setCompanion'),
+-    'maker.imDefaultSettingsGet': () => ({
+-      agentKind: 'claude-code',
+-      agents: {
+-        'claude-code': { model: '' },
+-        'codex': { model: '' },
+-        'pi': { model: '' },
+-      },
+-    }),
+-    'maker.imDefaultSettingsSet': () => unsupported('maker.imDefaultSettingsSet'),
+-    'wecomGroupNotification.getState': () => ({ enabled: false }),
++    'wecomGroupNotification.getState': () => ({ configured: false, enabled: false }),
+     'maker.projectAutomation.listPendingImports': () => STATIC.emptyList,
+     'appearanceSettings.ensureWallpaperImage': () => null,
++    'appearanceSettings.ensureWallpaperVideo': () => null,
++    'appearanceSettings.wallpaperPlaylist': ([action]) => action?.type === 'get'
++      ? { entries: [], current: null, order: 'sequence', trigger: 'manual', minutes: 30 }
++      : unsupported('appearanceSettings.wallpaperPlaylist'),
++    'companionWallpapers.getSync': () => STATIC.emptyRecord,
++    'companionWallpapers.get': () => STATIC.emptyRecord,
+     'appReadyForBot': () => true,
+     'sidebarTabWindow.getState': () => ({ visible: false }),
+     'rightSidebarWindow.getState': () => ({ visible: false }),
+     'performanceTrace.command': () => ({ phase: 'idle', startedAt: null, reportId: null, uploaded: false, partial: false, durationMs: 0 }),
+-    'maker.listSessionBackgroundActivity': () => STATIC.emptyList,
+     'getCindyMakeState': () => ({ active: false }),
+     'ghosts.uiPrompts': () => STATIC.emptyList,
+     'ghosts.takePendingInstall': () => ({ filePath: null }),
+@@ -1036,69 +1175,40 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'regionScreenshotCompose.take': () => null,
+     'binding.listAttached': () => STATIC.emptyList,
+     'maker.getCompanionCloudState': () => STATIC.companionCloud,
+-    'ghosts.legacyRecoveryStatus': () => ({ inProgress: false }),
++    'ghosts.legacyRecoveryStatus': () => ({ state: 'none', legacyPluginCount: 0, canRetry: false }),
+     'maker.requestProviderModelsAutoRefresh': () => undefined,
+     'maker.scanLocalCli': () => STATIC.localCliDetections,
+     'maker.llamaCppStatus': () => STATIC.llamaCppStatus,
+     'maker.localModelStatus': () => STATIC.localModelStatus,
+     'maker.prewarmSession': () => undefined,
+-    'maker.piKernel.getState': () => STATIC.piKernelState,
+     'maker.piKernel.install': () => unsupported('maker.piKernel.install'),
+-    'maker.agent.getBinaryVersion': (args) => ({
+-      kind: args?.[0] ?? 'claude-code',
+-      binaryPath: args?.[0] ?? null,
+-      version: '1.4.0',
+-      latestVersion: null,
+-      updateAvailable: false,
+-      latestCheckFailed: false,
+-    }),
+-    'maker.getGoalStatus': () => null,
+-    'maker.setGoal': () => unsupported('maker.setGoal'),
+     'maker.clearGoal': () => unsupported('maker.clearGoal'),
+     'maker.pauseGoal': () => unsupported('maker.pauseGoal'),
+     'maker.resumeGoal': () => unsupported('maker.resumeGoal'),
+-    'maker.listCustomMcpServers': () => ({ servers: STATIC.emptyList }),
+-    'maker.createCustomMcpServer': () => unsupported('maker.createCustomMcpServer'),
+-    'maker.updateCustomMcpServer': () => unsupported('maker.updateCustomMcpServer'),
+-    'maker.deleteCustomMcpServer': () => unsupported('maker.deleteCustomMcpServer'),
+-    'maker.refreshCustomMcpCodex': () => unsupported('maker.refreshCustomMcpCodex'),
+     'prepareHarnessUpdate': () => unsupported('prepareHarnessUpdate'),
+     'anyActivityBlockingRelaunch': () => false,
+     'relaunchForHarnessUpdate': () => unsupported('relaunchForHarnessUpdate'),
+     'maker.updateGoal': () => unsupported('maker.updateGoal'),
+-    'localAgent.developerConnection': () => ({ state: 'stopped' }),
++    'localAgent.developerConnection': () => null,
+     'localAgent.connections': () => STATIC.emptyList,
+     'localAgent.answerConfirmation': () => unsupported('localAgent.answerConfirmation'),
+     'localAgent.setCreateVisibleSessions': () => unsupported('localAgent.setCreateVisibleSessions'),
+     'localAgent.revoke': () => unsupported('localAgent.revoke'),
+-    'remoteDesktop.state': () => ({ enabled: false, active: null, overlay: false, permissionGuide: false, windowsSupport: 'unavailable' }),
+-    'remoteDesktop.permissions': () => ({ screen: 'granted', accessibility: 'granted', inputMonitoring: 'granted' }),
+-    'remoteDesktop.openPermission': () => undefined,
+-    'remoteDesktop.dismissPermissionGuide': () => undefined,
++    'aiVirtualDisplay.status': () => ({
++      supported: false, platform: 'other', backend: 'unsupported', active: false, display: null,
++      unsupportedCode: 'UNSUPPORTED_BY_HOST',
++      capabilities: { create: false, routeWindow: false, routeBrowser: false, remoteDesktopView: false, nonFocusStealing: false },
++    }),
++    'remoteDesktop.state': () => ({ enabled: false, permissionGuide: false }),
++    'remoteDesktop.permissions': () => ({ screenRecording: 'unknown', accessibility: 'unknown' }),
+     'remoteDesktop.enable': () => unsupported('remoteDesktop.enable'),
+-    'remoteDesktop.windowsSupport': () => undefined,
+     'remoteDesktop.stop': () => unsupported('remoteDesktop.stop'),
+-    'maker.usage.getHistory': () => ({
+-      ...STATIC.usageHistory,
+-      todayKey: new Date().toISOString().slice(0, 10),
+-    }),
+-    'maker.usage.getToday': () => null,
+-    'maker.usage.getAccount': () => null,
+-    'maker.usage.getCodexRateLimits': () => ({ available: false }),
+-    'maker.usage.getClaudeSubscription': () => null,
+-    'maker.usage.getXaiSubscription': () => null,
+     'maker.getSessionAgentSwitchIntent': (args) => (
+       rpc('/sessions/agent-switch-intent', { sessionId: args?.[0] })
+     ),
+-    'maker.getSessionContextWindowBounds': () => null,
+-    'maker.getModelContextLimit': () => null,
+-    'maker.getSessionTurnActive': () => ({ active: false }),
+-    'maker.listSessionBackgroundTasks': () => [],
+-    'maker.getSessionBackgroundActivity': () => null,
+-    'maker.listSideChats': () => [],
+     'binding.resolveSession': () => null,
+     'resolvePathBatch': () => [],
+-    'maker.claudeOAuthStatus': () => ({ connected: false }),
++    'maker.claudeOAuthStatus': () => ({ authorized: false }),
+     'maker.claudeSessionRouteGet': () => null,
+     'learn.listRuns': () => [],
+   };
+@@ -1111,6 +1221,10 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'layout.getStateSync': true,
+     'appearanceSettings.getSync': true,
+     'appShortcuts.getState': true,
++    'appShortcuts.setRecording': true,
++    'voiceInput.getHistory': true,
++    'voiceInput.getHistoryForRefinement': true,
++    'voiceInput.getMicrophonePermissionCached': true,
+     'voiceInput.getReadinessCached': true,
+     'voiceInput.getSystemPermissionsCached': true,
+   };
+@@ -1167,7 +1281,20 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+             reason: parsed.reason,
+           });
+         } else if (parsed.type === 'plugin_push') {
++          if (parsed.channel === 'ghosts:changed') void loadGhosts();
++          if (parsed.channel === 'maker:agents:changed' || parsed.channel === 'maker:provider:changed') invalidateAgents();
+           const subscriber = {
++            'database-size-warning:changed': 'localDb.databaseSizeWarning.onChanged',
++            'usage:today-spend-changed': 'maker.usage.onTodaySpendChanged',
++            'usage:today-tokens-changed': 'maker.usage.onTodayTokensChanged',
++            'usage:model-pricing-changed': 'maker.usage.onModelPricingChanged',
++            'usage:reference-model-pricing-changed': 'maker.usage.onReferenceModelPricingChanged',
++            'maker:agents:changed': 'maker.onAgentsChanged',
++            'maker:mcp:changed': 'maker.onMcpChanged',
++            'maker:pi-packages:changed': 'maker.onPiPackagesChanged',
++            'maker:plugin-engines-changed': 'maker.onPluginEnginesChanged',
++            'skillhub:local-state-changed': 'skillhub.onLocalStateChanged',
++            'skillhub:usage-analytics-refreshed': 'skillhub.onUsageAnalyticsRefreshed',
+             'ghosts:changed': 'ghosts.onChanged',
+             'ghosts:runtime-changed': 'ghosts.onRuntimeChanged',
+             'ghosts:card-updated': 'ghosts.onCardUpdated',
+@@ -1190,8 +1317,18 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+             'local-db:recent-workdirs:changed': 'localDb.recentWorkdirs.onChanged',
+           }[parsed.channel];
+           if (subscriber) emit(subscriber, parsed.payload);
++        } else if (parsed.type === 'schedule_event') {
++          emit('maker.schedule.onEvent', parsed.event ?? parsed, parsed.ownerStamp);
+         } else if (parsed.type === 'settings_changed') {
+-          if (parsed.domain === 'appearance') {
++          if (parsed.domain === 'memory') {
++            emit('appPreferenceControl.onSettingsChanged', { section: 'memory', ownerStamp: parsed.value });
++          } else if (parsed.domain === 'voiceInput') {
++            if (profileLoad) profileLoad.voiceInput = parsed.value;
++            else if (ownerSettingsReady && ownerStamp().dataOwnerId) {
++              updateVoiceSnapshot(parsed.value);
++              emit('voiceInput.onDataChanged', settingsMirror.voiceInput);
++            }
++          } else if (parsed.domain === 'appearance') {
+             settingsMirror.appearance = parsed.value;
+             emit('appearanceSettings.onChanged', parsed.value);
+           } else if (parsed.domain === 'layout') {
+@@ -1213,14 +1350,14 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+         } else if (parsed.type === 'task_tags_changed') {
+           emit('localDb.taskTags.onChanged', parsed.payload, parsed.ownerStamp);
+         } else if (parsed.type === 'session_changed') {
+-          if (parsed.action === 'create') {
+-            emit('localDb.sessions.onCreated', parsed.session);
+-          } else if (parsed.action === 'update' || parsed.patch) {
+-            emit('localDb.sessions.onPatched', { sessionId: parsed.sessionId, patch: parsed.patch });
+-          } else if (parsed.action === 'discard_provisional' || parsed.status === 'deleted') {
+-            emit('localDb.sessions.onPatched', { sessionId: parsed.sessionId, patch: { status: 'deleted' } });
+-          } else if (parsed.status) {
+-            emit('localDb.sessions.onPatched', { sessionId: parsed.sessionId, patch: { status: parsed.status } });
++          const created = parsed.action === 'create';
++          const status = parsed.action === 'discard_provisional' ? 'deleted' : parsed.status;
++          const patch = parsed.patch ?? (status ? { status } : null);
++          if (created || patch) {
++            const event = created ? 'onCreated' : 'onPatched';
++            const data = created ? parsed.session : { sessionId: parsed.sessionId, patch };
++            emit(`localDb.sessions.${event}`, data, parsed.ownerStamp);
++            emit(`localDb.sessionsPush.${event}`, data, parsed.ownerStamp);
+           }
+         } else if (parsed.type === 'message_created') {
+           emit('localDb.messages.onCreated', { sessionId: parsed.sessionId, message: parsed.message });
+@@ -1274,18 +1411,22 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+ 
+   const syncSnapshots = new Map();
+   let ghostsCache = null;
++  let ghostRevision = 0;
+   async function loadGhosts() {
+-    const stamp = ownerStamp();
+-    const installed = await hostChannels['ghosts.listSync']().catch(() => []);
+-    if (!sameOwner(stamp, ownerStamp())) return;
+-    ghostsCache = Array.isArray(installed) ? installed : [];
++    const revision = ++ghostRevision;
++    const { signal } = ownerRequests;
++    const installed = await hostChannels['ghosts.listSync']().catch(() => null);
++    if (signal.aborted || revision !== ghostRevision || !Array.isArray(installed)) return;
++    ghostsCache = installed;
+     syncSnapshots.delete('ghosts.listSync\u0000[]');
+   }
+   void loadGhosts();
+-  let capabilitiesCache = new Map();
+ 
+   const VALUE_CHANNELS = Object.freeze({
+     'hostConnection.client': 'browser',
++    'voiceInput.supportsGlobalShortcut': false,
++    'hostClientMode': false,
++    'hostSettings.hostOwned': false,
+     'osRelease': window.__cindyBoot?.osRelease ?? '',
+     'clientEndpoints.websiteUrl': 'https://cindy.app',
+     'appDisplayVersion': appVersion,
+@@ -1385,6 +1526,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     if (event.persisted) return;
+     endLoginOperation();
+     profileLoad?.abort.abort();
++    ownerRequests.abort();
+     eventConnection?.stop();
+   });
+   window.addEventListener('pageshow', event => { if (event.persisted) eventConnection?.reconnect(); });
+diff --git a/apps/web/web-ipc-table.js b/apps/web/web-ipc-table.js
+new file mode 100644
+index 0000000000..35e30a4ced
+--- /dev/null
++++ b/apps/web/web-ipc-table.js
+@@ -0,0 +1,85 @@
++export const WEB_IPC_OPERATIONS = Object.freeze([
++  'billing.getBalance', 'billing.getCreditUsage', 'billing.getCatalog', 'billing.listOrders',
++  'billing.listPaymentHistory', 'billing.getCurrentSubscription', 'billing.getGiftCardPurchasePolicy',
++  'billing.listPurchasedGiftCards', 'billing.previewGiftCard', 'billing.redeemGiftCard', 'billing.getOrder',
++  'billing.createTopup', 'billing.refreshTopup', 'billing.cancelTopup', 'billing.retryTopup',
++  'billing.createGiftCardOrder', 'billing.revealPurchasedGiftCard', 'billing.sendPurchasedGiftCardEmail',
++  'billing.createSubscription', 'billing.refreshSubscriptionPurchase', 'billing.cancelCurrentSubscription',
++  'billing.resumeCurrentSubscription', 'billing.openSubscriptionPortal', 'billing.quotePlanChange',
++  'billing.confirmPlanChange', 'billing.refreshPlanChange', 'billing.cancelPlanChange', 'billing.createRefundRequest',
++  'billing.cancelRefundRequest', 'billing.createTaxInvoice', 'billing.cancelTaxInvoice',
++
++  'maker.usage.getHistory', 'maker.usage.getToday', 'maker.usage.getAccount', 'maker.usage.getCodexRateLimits',
++  'maker.usage.getClaudeSubscription', 'maker.usage.getXaiSubscription',
++
++  'maker.memoryGetSettings', 'maker.memoryGetSettingsState', 'maker.memoryGet', 'maker.memorySet',
++  'maker.makerMemorySetEnabled', 'maker.memoryResetSettings', 'maker.memoryPreserveLegacyMakerDisabled',
++  'maker.memoryEntries.scopes', 'maker.memoryEntries.list', 'maker.memoryEntries.read',
++  'maker.memoryEntries.update', 'maker.memoryEntries.delete', 'maker.codexCompactionGet', 'maker.codexCompactionSet',
++  'maker.compactionGetPct', 'maker.compactionSetPct', 'maker.compactionResetPct', 'maker.compactionGetState',
++  'maker.piCompactionGetPct', 'maker.piCompactionSetPct', 'maker.piCompactionResetPct', 'maker.piCompactionGetState',
++  'maker.gitSafetyGet', 'maker.gitSafetySet', 'maker.gitSafetyReset', 'maker.sessionRuntimeFallbackGet',
++  'maker.sessionRuntimeFallbackSet', 'maker.sessionRuntimeFallbackReset', 'maker.silentEncryptedRetryGet',
++  'maker.silentEncryptedRetrySet', 'maker.silentEncryptedRetryReset', 'maker.agentResourceSettingsGet',
++  'maker.agentResourceSettingsSet', 'maker.agentResourceSettingsReset', 'localDb.orcaWorkflows.getCollaborationSettings',
++  'maker.chatEmbeddingGet', 'maker.chatEmbeddingSet', 'maker.chatEmbeddingReset',
++
++  'maker.setProviderOrder', 'maker.setProviderPresentation', 'maker.setModelDisable', 'maker.syncModelVisibility',
++  'maker.setModelReasoningOverride', 'maker.getModelContextLimit', 'maker.setModelContextLimit',
++  'maker.resetModelContextLimit', 'maker.setModelCompaction', 'maker.listPiPackages', 'maker.mutatePiPackage',
++
++  'maker.plugins.list', 'maker.plugins.getState', 'maker.plugins.setEnabled', 'maker.plugins.clearEnabled',
++  'maker.plugins.setProjectEnabled', 'maker.plugins.clearProjectEnabled', 'maker.listCustomMcpServers',
++  'maker.createCustomMcpServer', 'maker.updateCustomMcpServer', 'maker.deleteCustomMcpServer',
++  'maker.refreshCustomMcpCodex', 'maker.listMcpDuplicates', 'maker.chooseMcpDuplicate',
++
++  'maker.schedule.list', 'maker.schedule.get', 'maker.schedule.create', 'maker.schedule.update',
++  'maker.schedule.delete', 'maker.schedule.pause', 'maker.schedule.resume', 'maker.schedule.runNow',
++  'maker.schedule.listRuns', 'maker.schedule.deleteRun', 'maker.schedule.getInflightCount',
++  'maker.schedule.getRuntimeState', 'maker.schedule.listSidebarIndexRuns', 'maker.schedule.getUnreadRunCount',
++  'maker.schedule.markRunRead', 'maker.schedule.markAllRunsRead', 'maker.schedule.markScheduleRunsRead',
++  'maker.schedule.groupDeliveryTargets', 'maker.schedule.groupDelivery',
++
++  'dialogueWorkspace.get', 'dialogueWorkspace.reset', 'buddyWorkspace.get', 'buddyWorkspace.reset',
++  'projectsRoot.get', 'projectsRoot.reset', 'taskExportDirectory.get',
++  'localDb.databaseSizeWarning.getSettings', 'localDb.databaseSizeWarning.setSettings',
++  'localDb.databaseSizeWarning.resetSettings', 'localDb.databaseSizeWarning.getStatus', 'localDb.databaseSizeWarning.measure',
++  'maker.agent.getBinaryVersion', 'maker.piKernel.getState',
++
++  'localDb.bots.list', 'localDb.bots.get', 'localDb.bots.create', 'localDb.bots.createCanonicalSession',
++  'localDb.bots.ownsProject', 'localDb.bots.workbench.followScopes', 'localDb.bots.getModelChainSettings',
++  'localDb.bots.setModelChainSettings', 'localDb.bots.resetModelChainSettings', 'localDb.bots.readState.get',
++  'localDb.bots.readState.update', 'maker.imDefaultSettingsGet', 'maker.imDefaultSettingsSet', 'maker.imDefaultSettingsReset',
++
++  'skillhub.sync', 'skillhub.listMarket', 'skillhub.listCategories', 'skillhub.info', 'skillhub.validateFrontmatter',
++  'skillhub.hasSnapshot', 'skillhub.getUsageSummary', 'skillhub.getUsageDiagnosisContext',
++  'skillhub.getPublishedFiles', 'skillhub.readPublishedFile', 'skillhub.listPublishedVersions',
++
++  'maker.getGoalStatus', 'maker.setGoal', 'maker.getContextUsage', 'maker.getSessionContextWindowBounds',
++  'maker.getSessionTurnActive', 'maker.listSessionBackgroundActivity', 'maker.getSessionBackgroundActivity',
++  'maker.listSessionBackgroundTasks', 'maker.listSideChats', 'localDb.messages.around', 'localDb.sessions.resolveReferences',
++]);
++
++export function webIpcArgs(operation, args) {
++  switch (operation) {
++    case 'billing.openSubscriptionPortal': return [];
++    case 'maker.setProviderOrder': {
++      const [dataOwnerId, ownerGeneration, providerIds] = args;
++      return [{ dataOwnerId, ownerGeneration, providerIds }];
++    }
++    case 'maker.agentResourceSettingsSet': return [{ key: args[0], value: args[1] }];
++    case 'maker.gitSafetySet': return [typeof args[0] === 'boolean' ? (args[0] ? 'all-projects' : 'off') : args[0]];
++    case 'maker.piKernel.getState': return [args[0] === undefined ? false : args[0]];
++    case 'skillhub.sync': return [Array.isArray(args[0]) ? { slugs: args[0] } : args[0]];
++    case 'skillhub.info':
++    case 'skillhub.listPublishedVersions': return [{ name: args[0], catalogScope: args[1] }];
++    case 'skillhub.hasSnapshot': return [{ name: args[0] }];
++    case 'skillhub.getUsageSummary':
++    case 'skillhub.getUsageDiagnosisContext': return [{ name: args[0]?.name }];
++    default: {
++      let length = args.length;
++      while (length && args[length - 1] === undefined) length--;
++      return args.slice(0, length);
++    }
++  }
++}

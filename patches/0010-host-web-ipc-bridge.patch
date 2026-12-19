@@ -1,0 +1,918 @@
+# Local patch 0010 (Host Web IPC bridge for owner-scoped non-native operations & SSE owner filtering)
+# Upstream issue: TBD (expose 168 non-native Host IPC bindings to authenticated browser sessions via
+#                 POST /api/web-ipc with runtime epoch, owner stamp, schema validation, hold refusal,
+#                 and owner-scoped Web SSE forwarding; also unpack patch.deleteTarget in /api/sessions/update)
+# Removal:        Delete once upstream Host serves these operations to Web clients and upstream.lock moves past it.
+
+diff --git a/apps/host/src/main.ts b/apps/host/src/main.ts
+index 0a631f3de9..fbb427b030 100644
+--- a/apps/host/src/main.ts
++++ b/apps/host/src/main.ts
+@@ -298,6 +298,7 @@ import { SKILLHUB_LOCAL_STATE_CHANGED, SKILLHUB_PUBLISH_PROGRESS } from '@cindy/
+ import type { HostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry';
+ import { deriveSkillhubIdentityPolicy } from '../../desktop/src/shared/skillhubIdentityPolicy.js';
+ import { createSkillhubHostIpcRoute } from './skills/skillhub-ipc-route.js';
++import { createHostWebIpcRoute } from './web-ipc-route.js';
+ import { createSkillhubMarketFetcher } from './skills/skillhub-ipc-service.js';
+ import { createHostGoalDefaults, createHostGoalRuntime, startupResumeGoalPorts } from './agent/goal-runtime.js';
+ import { BUILTIN_API_KEY_SILENT_CHANNELS } from './ipc-bindings/builtin-api-key.js';
+@@ -3901,12 +3902,9 @@ function resumeCompanionInvitations(): void {
+   void recoverHostCompanionInvitations(profileDir, hostAssemblyContext.companionProfile).catch(error =>
+     companionLog.warn('companion invitation recovery postponed', { error: error instanceof Error ? error.name : typeof error }));
+ }
+-const ipcRoute = createSkillhubHostIpcRoute({
+-  deletionReplies: true,
+-  instanceId,
+-  silentChannels: BUILTIN_API_KEY_SILENT_CHANNELS,
+-  captureReplyScope: createHostReplyScopes(hostAssemblyContext),
+-  bindings: createHostIpcBindings({
++const captureReplyScope = createHostReplyScopes(hostAssemblyContext);
++const ipcBindings = createHostIpcBindings(
++  {
+     getBuiltinApiKeyPresence: () => providerConfig?.hasBuiltinApiKey,
+     builtinApiKeyWrites: {
+       ...taskWriteAdmission,
+@@ -4134,7 +4132,20 @@ const ipcRoute = createSkillhubHostIpcRoute({
+       : Promise.resolve(),
+     getGhostSetupInteractionBridge: () => plugins?.authorization.bridge ?? null,
+     getWorkerPermissionSeed: () => orca,
+-  }, hostAssemblyContext),
++  },
++  hostAssemblyContext,
++);
++const webIpcRuntime = randomBytes(16).toString('hex');
++const webIpcRoute = createHostWebIpcRoute({
++  webIpcRuntime, bindings: ipcBindings, captureReplyScope, readSessionOwnerStamp,
++  hostWriteRefusal, assertWritable: assertHostIpcWritable,
++});
++const ipcRoute = createSkillhubHostIpcRoute({
++  deletionReplies: true,
++  instanceId,
++  silentChannels: BUILTIN_API_KEY_SILENT_CHANNELS,
++  captureReplyScope,
++  bindings: ipcBindings,
+   readOwnerStamp: getActiveDataOwnerPushStamp,
+   isOwnerBoundaryPending: isAppSessionBoundaryPending,
+   allowOwnerDrainSettlement: () => nativeSkillDraining?.('owner') ?? false,
+@@ -4225,7 +4236,7 @@ const serverDeps = {
+   relaunchActivity: hostRelaunchActivity,
+   pluginChromium: () => chromiumReadiness,
+   legacyPluginApprovals: () => plugins?.legacyPluginApprovals() ?? null,
+-  ipcRoute,
++  ipcRoute, webIpcRoute, webIpcRuntime,
+   requiresNativeOwnerEvent, workerChangeOwner,
+   readSessionOwnerStamp,
+   connectProjectSearch: projectSearch.connect,
+@@ -4283,6 +4294,7 @@ const serverDeps = {
+     const profile = currentProfileSettings();
+     const auth = projectAuthState();
+     return {
++      webIpcRuntime,
+       appVersion: layout.version,
+       platform: process.platform,
+       osRelease: os.release(),
+diff --git a/apps/host/src/server.mjs b/apps/host/src/server.mjs
+index 3a6ef92201..e634108a62 100644
+--- a/apps/host/src/server.mjs
++++ b/apps/host/src/server.mjs
+@@ -26,9 +26,26 @@ import { createWebAuth, isLoopbackRequest, CONNECT_PAGE, CONNECT_SCRIPT } from '
+ import { buildWebShim } from './web-client-build.mjs';
+ import { HOST_MIGRATION_PROGRESS as migration, SKILLHUB_LOCAL_STATE_CHANGED, SKILLHUB_PUBLISH_PROGRESS } from '@cindy/maker-shared/host-channel-contract';
+ import { HOST_GIT_WATCH_STREAM_HEADER, HOST_IPC_CALLER_DOCUMENT_HEADER, HOST_IPC_DOCUMENT_POLICY, HOST_IPC_MANIFEST_PATH, HOST_IPC_PATH_PREFIX, HOST_STARTUP_RESUME_CAPABILITY, hostIpcPath, isCompanionCloudChannel, isHostGhostMirrorPush } from '@cindy/maker-shared/host-ipc-registry';
+-import { PROFILE_UPDATE_CHANNEL, PROFILE_UPDATE_BODY_LIMIT } from '@cindy/maker-shared/host-ipc-registry';
++import { matchesHostIpcOwnerStamp, PROFILE_UPDATE_CHANNEL, PROFILE_UPDATE_BODY_LIMIT } from '@cindy/maker-shared/host-ipc-registry';
+ 
+ const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
++const WEB_IPC_BODY_LIMIT = 64 * 1024;
++const WEB_IPC_PUSHES = new Set([
++  'database-size-warning:changed', 'usage:today-spend-changed', 'usage:today-tokens-changed',
++  'usage:model-pricing-changed', 'usage:reference-model-pricing-changed', 'maker:mcp:changed',
++  'maker:pi-packages:changed', 'maker:plugin-engines-changed', SKILLHUB_LOCAL_STATE_CHANGED,
++  'skillhub:usage-analytics-refreshed',
++]);
++
++function webEventIsCurrent(event, live, subscription, deps) {
++  const memory = event.type === 'settings_changed' && event.domain === 'memory';
++  if (!memory && event.type !== 'schedule_event' && !(event.type === 'plugin_push' && WEB_IPC_PUSHES.has(event.channel))) return true;
++  const current = deps.readSessionOwnerStamp?.();
++  if (!current?.dataOwnerId || !matchesHostIpcOwnerStamp(subscription, current)) return false;
++  if (memory && !matchesHostIpcOwnerStamp(event.value, current)) return false;
++  return event.ownerStamp === undefined ? live || memory : matchesHostIpcOwnerStamp(event.ownerStamp, current);
++}
++
+ const HOST_PROMPT_BUFFER_BYTES = 1024 * 1024;
+ const HOST_SERVER_KEEP_ALIVE_TIMEOUT_MS = 65_000;
+ const HOST_SERVER_HEADERS_TIMEOUT_MS = 70_000;
+@@ -171,6 +188,58 @@ function wallpaperWriter(response, stream, owner) {
+   };
+ }
+ 
++async function serveWebIpc(request, response, deps, isDraining) {
++  const route = deps.webIpcRoute;
++  if (!route) { send(response, 404, { error: 'not_found' }); return; }
++  const caller = deps.webAuth.caller(request.headers.cookie)
++    ?? (isAuthorized(request.headers.authorization, deps.token) ? `local-api:${deps.instanceId}` : null);
++  const holdGeneration = deps.profileHoldGeneration?.();
++  const controller = new AbortController();
++  const abort = () => controller.abort();
++  const revoke = deps.webAuth.onSessionRevoke(id => { if (id === caller) abort(); });
++  request.once('aborted', abort);
++  response.once('close', abort);
++  if (request.aborted || response.destroyed || response.closed) abort();
++  const context = {
++    caller, headers: request.headers, signal: controller.signal, isDraining,
++    callerIsCurrent: () => caller?.startsWith('web:') ? deps.webAuth.caller(request.headers.cookie) === caller
++      : isAuthorized(request.headers.authorization, deps.token) && ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress),
++    ownerReady: () => deps.isOwnerReady?.() !== false,
++    holdChanged: () => holdGeneration !== deps.profileHoldGeneration?.(),
++  };
++  try {
++    const blocked = route.refusal(context);
++    if (blocked) { send(response, blocked.status, blocked.body); return; }
++    if (request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
++      send(response, 415, { error: 'UNSUPPORTED_MEDIA_TYPE', message: 'Expected application/json' }); return;
++    }
++    const chunks = [];
++    let size = 0;
++    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
++      size += chunk.length;
++      if (size > WEB_IPC_BODY_LIMIT) {
++        send(response, 413, { error: 'PAYLOAD_TOO_LARGE', message: 'Request too large' }, { connection: 'close' }); return;
++      }
++      chunks.push(chunk);
++    }
++    let body;
++    try { body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
++    catch { body = null; }
++    if (!body || typeof body !== 'object' || Array.isArray(body)) {
++      send(response, 400, { error: 'INVALID_PARAMS', message: 'Invalid JSON object' }); return;
++    }
++    const routed = await route.handle({ ...context, body });
++    if (!response.writableEnded && !response.destroyed) {
++      const result = routed.finalizeReply?.() ?? routed;
++      send(response, result.status, result.body);
++    }
++  } finally {
++    request.off('aborted', abort);
++    response.off('close', abort);
++    revoke();
++  }
++}
++
+ export function createHostServer(input) {
+   const deps = { ...input, webAuth: input.webAuth ?? createWebAuth() };
+   const service = input.service ?? createHostService(deps);
+@@ -243,8 +312,9 @@ export function createHostServer(input) {
+       response.setHeader('x-content-type-options', 'nosniff');
+       response.setHeader('x-frame-options', 'DENY');
+       if (!isLoopbackRequest(request)) { send(response, 403, { error: 'origin_not_allowed' }); return; }
++      const webIpc = request.method === 'POST' && url.pathname === '/api/web-ipc';
+       const expectedInstance = request.headers['x-cindy-host-instance'];
+-      if (expectedInstance !== undefined) {
++      if (expectedInstance !== undefined && !webIpc) {
+         if (!isAuthorized(request.headers.authorization, deps.token)) { send(response, 401, { error: 'unauthorized' }); return; }
+         if (!deps.instanceId || expectedInstance !== deps.instanceId) {
+           send(response, 409, { error: 'host_instance_changed' }); return;
+@@ -364,7 +434,7 @@ export function createHostServer(input) {
+       const signedOutEvents = request.method === 'GET' && url.pathname === '/events' && !isTrustedNativeClient()
+         && deps.isOwnerReady?.() === false && deps.isCleanlySignedOutIdle?.() === true;
+       if (ownerRequest) {
+-        if (!nativeUninstallDrain && (ownerPaused || logoutFlight || (!deletionControl && !signedOutConsent && !signedOutEvents && deps.isOwnerReady?.() === false))) {
++        if (!webIpc && !nativeUninstallDrain && (ownerPaused || logoutFlight || (!deletionControl && !signedOutConsent && !signedOutEvents && deps.isOwnerReady?.() === false))) {
+           if (request.method === 'POST' && url.pathname.startsWith('/api/relaunch/')) {
+             if (!isWebAuthorized(request, deps)) { send(response, 401, { error: 'unauthorized' }); return; }
+             if (!isTrustedNativeClient()) {
+@@ -584,7 +654,12 @@ export function createHostServer(input) {
+ 
+       if (request.method === 'POST' && url.pathname.startsWith('/api/')) {
+         if (!isWebAuthorized(request, deps)) {
+-          send(response, 401, { error: 'unauthorized' }); return;
++          send(response, 401, webIpc ? { error: 'UNAUTHORIZED', message: 'Session unavailable' } : { error: 'unauthorized' }); return;
++        }
++        if (webIpc) {
++          await serveWebIpc(request, response, deps,
++            () => stopping || ownerPaused || !!logoutFlight || ingressOwnerDrain !== ownerDrainGeneration);
++          return;
+         }
+         const skillEdit = url.pathname === hostIpcPath('skillhub:write-file') && isTrustedNativeClient();
+         const sshTaskRequest = deps.sshTaskPort && isTrustedNativeClient()
+@@ -822,7 +897,8 @@ export function createHostServer(input) {
+             response.end();
+             return;
+           }
+-          const hideOwnerEvent = (privateEvent && (!matchesCurrent || !matchesSubscription))
++          const hideOwnerEvent = (!native && !webEventIsCurrent(event, live, webOwnerAtSubscribe, deps))
++            || (privateEvent && (!matchesCurrent || !matchesSubscription))
+             || (sessionEvent && (!matchesCurrent || (native ? !matchesSubscription
+               : webOwnerAtSubscribe?.dataOwnerId !== owner?.dataOwnerId
+                 || webOwnerAtSubscribe?.ownerGeneration !== owner?.ownerGeneration)));
+diff --git a/apps/host/src/service.mjs b/apps/host/src/service.mjs
+index 521ae361f9..2801e5480c 100644
+--- a/apps/host/src/service.mjs
++++ b/apps/host/src/service.mjs
+@@ -240,7 +240,8 @@ export function createHostService(deps) {
+         return { status: 200, body: await deps.me() };
+     }
+     if (url.pathname === '/api/auth/state') {
+-        return { status: 200, body: await (deps.getAuthState ? deps.getAuthState() : deps.me()) };
++        const state = await (deps.getAuthState ? deps.getAuthState() : deps.me());
++        return { status: 200, body: deps.webIpcRuntime ? { ...state, webIpcRuntime: deps.webIpcRuntime } : state };
+     }
+     if (url.pathname === '/api/auth/refresh') {
+         return { status: 200, body: await (deps.refreshAuth ? deps.refreshAuth() : { ok: true }) };
+@@ -282,7 +283,14 @@ export function createHostService(deps) {
+         return { status: 201, body: await deps.createSession(body) };
+     }
+     if (url.pathname === '/api/sessions/update') {
+-        return { status: 200, body: await deps.updateSession(String(body.sessionId ?? ''), body.patch ?? {}, body.deleteTarget !== undefined ? { deleteTarget: body.deleteTarget } : undefined) };
++        const deleteTarget = body.deleteTarget ?? body.patch?.deleteTarget;
++        let patch = body.patch ?? {};
++        if (Object.hasOwn(patch, 'deleteTarget')) {
++          patch = { ...patch };
++          delete patch.deleteTarget;
++        }
++        return { status: 200, body: await deps.updateSession(String(body.sessionId ?? ''), patch,
++          deleteTarget !== undefined ? { deleteTarget } : undefined) };
+     }
+     if (url.pathname === '/api/sessions/set-effort') {
+       const result = body.options !== undefined
+diff --git a/apps/host/src/web-ipc-operations.ts b/apps/host/src/web-ipc-operations.ts
+new file mode 100644
+index 0000000000..706853421a
+--- /dev/null
++++ b/apps/host/src/web-ipc-operations.ts
+@@ -0,0 +1,179 @@
++export const WEB_IPC_OPERATIONS = Object.freeze({
++  'billing.getBalance': 'billing:get-balance',
++  'billing.getCreditUsage': 'billing:get-credit-usage',
++  'billing.getCatalog': 'billing:get-catalog',
++  'billing.listOrders': 'billing:list-orders',
++  'billing.listPaymentHistory': 'billing:list-payment-history',
++  'billing.getCurrentSubscription': 'billing:get-current-subscription',
++  'billing.getGiftCardPurchasePolicy': 'billing:get-gift-card-purchase-policy',
++  'billing.listPurchasedGiftCards': 'billing:list-purchased-gift-cards',
++  'billing.previewGiftCard': 'billing:preview-gift-card',
++  'billing.redeemGiftCard': 'billing:redeem-gift-card',
++  'billing.getOrder': 'billing:get-order',
++  'billing.createTopup': 'billing:create-topup',
++  'billing.refreshTopup': 'billing:refresh-topup',
++  'billing.cancelTopup': 'billing:cancel-topup',
++  'billing.retryTopup': 'billing:retry-topup',
++  'billing.createGiftCardOrder': 'billing:create-gift-card-order',
++  'billing.revealPurchasedGiftCard': 'billing:reveal-purchased-gift-card',
++  'billing.sendPurchasedGiftCardEmail': 'billing:send-purchased-gift-card-email',
++  'billing.createSubscription': 'billing:create-subscription',
++  'billing.refreshSubscriptionPurchase': 'billing:refresh-subscription-purchase',
++  'billing.cancelCurrentSubscription': 'billing:cancel-current-subscription',
++  'billing.resumeCurrentSubscription': 'billing:resume-current-subscription',
++  'billing.openSubscriptionPortal': 'billing:open-subscription-portal',
++  'billing.quotePlanChange': 'billing:quote-plan-change',
++  'billing.confirmPlanChange': 'billing:confirm-plan-change',
++  'billing.refreshPlanChange': 'billing:refresh-plan-change',
++  'billing.cancelPlanChange': 'billing:cancel-plan-change',
++  'billing.createRefundRequest': 'billing:create-refund-request',
++  'billing.cancelRefundRequest': 'billing:cancel-refund-request',
++  'billing.createTaxInvoice': 'billing:create-tax-invoice',
++  'billing.cancelTaxInvoice': 'billing:cancel-tax-invoice',
++
++  'maker.usage.getHistory': 'maker:usage:history',
++  'maker.usage.getToday': 'maker:usage:today',
++  'maker.usage.getAccount': 'maker:usage:account',
++  'maker.usage.getCodexRateLimits': 'maker:usage:codex-rate-limits',
++  'maker.usage.getClaudeSubscription': 'maker:usage:claude-subscription',
++  'maker.usage.getXaiSubscription': 'maker:usage:xai-subscription',
++
++  'maker.memoryGetSettings': 'maker:memory:get-settings',
++  'maker.memoryGetSettingsState': 'maker:memory:get-settings-state',
++  'maker.memoryGet': 'maker:memory:get',
++  'maker.memorySet': 'maker:memory:set',
++  'maker.makerMemorySetEnabled': 'maker:maker-memory:set-enabled',
++  'maker.memoryResetSettings': 'maker:memory:reset-settings',
++  'maker.memoryPreserveLegacyMakerDisabled': 'maker:memory:preserve-legacy-maker-disabled',
++  'maker.memoryEntries.scopes': 'maker:memory-entries:scopes',
++  'maker.memoryEntries.list': 'maker:memory-entries:list',
++  'maker.memoryEntries.read': 'maker:memory-entries:read',
++  'maker.memoryEntries.update': 'maker:memory-entries:update',
++  'maker.memoryEntries.delete': 'maker:memory-entries:delete',
++  'maker.codexCompactionGet': 'maker:codex-compaction:get',
++  'maker.codexCompactionSet': 'maker:codex-compaction:set',
++  'maker.compactionGetPct': 'maker:compaction:get-pct',
++  'maker.compactionSetPct': 'maker:compaction:set-pct',
++  'maker.compactionResetPct': 'maker:compaction:reset-pct',
++  'maker.compactionGetState': 'maker:compaction:get-state',
++  'maker.piCompactionGetPct': 'maker:pi-compaction:get-pct',
++  'maker.piCompactionSetPct': 'maker:pi-compaction:set-pct',
++  'maker.piCompactionResetPct': 'maker:pi-compaction:reset-pct',
++  'maker.piCompactionGetState': 'maker:pi-compaction:get-state',
++  'maker.gitSafetyGet': 'maker:git-safety:get',
++  'maker.gitSafetySet': 'maker:git-safety:set',
++  'maker.gitSafetyReset': 'maker:git-safety:reset',
++  'maker.sessionRuntimeFallbackGet': 'maker:session-runtime-fallback:get',
++  'maker.sessionRuntimeFallbackSet': 'maker:session-runtime-fallback:set',
++  'maker.sessionRuntimeFallbackReset': 'maker:session-runtime-fallback:reset',
++  'maker.silentEncryptedRetryGet': 'maker:silent-encrypted-retry:get',
++  'maker.silentEncryptedRetrySet': 'maker:silent-encrypted-retry:set',
++  'maker.silentEncryptedRetryReset': 'maker:silent-encrypted-retry:reset',
++  'maker.agentResourceSettingsGet': 'maker:agent-resource-settings:get',
++  'maker.agentResourceSettingsSet': 'maker:agent-resource-settings:set',
++  'maker.agentResourceSettingsReset': 'maker:agent-resource-settings:reset',
++  'localDb.orcaWorkflows.getCollaborationSettings': 'maker:collaboration-settings:get',
++  'maker.chatEmbeddingGet': 'maker:chat-embedding:get',
++  'maker.chatEmbeddingSet': 'maker:chat-embedding:set',
++  'maker.chatEmbeddingReset': 'maker:chat-embedding:reset',
++
++  'maker.setProviderOrder': 'maker:provider:order:set',
++  'maker.setProviderPresentation': 'maker:provider:presentation:set',
++  'maker.setModelDisable': 'maker:model-disable:set',
++  'maker.syncModelVisibility': 'maker:model-visibility:sync',
++  'maker.setModelReasoningOverride': 'maker:model-reasoning:set',
++  'maker.getModelContextLimit': 'maker:model-context-limit:get',
++  'maker.setModelContextLimit': 'maker:model-context-limit:set',
++  'maker.resetModelContextLimit': 'maker:model-context-limit:reset',
++  'maker.setModelCompaction': 'maker:model-compaction:set',
++  'maker.listPiPackages': 'maker:pi-packages:list',
++  'maker.mutatePiPackage': 'maker:pi-packages:mutate',
++
++  'maker.plugins.list': 'maker:plugins:list',
++  'maker.plugins.getState': 'maker:plugins:get-state',
++  'maker.plugins.setEnabled': 'maker:plugins:set-enabled',
++  'maker.plugins.clearEnabled': 'maker:plugins:clear-enabled',
++  'maker.plugins.setProjectEnabled': 'maker:plugins:set-project-enabled',
++  'maker.plugins.clearProjectEnabled': 'maker:plugins:clear-project-enabled',
++  'maker.listCustomMcpServers': 'maker:mcp:custom:list',
++  'maker.createCustomMcpServer': 'maker:mcp:custom:create',
++  'maker.updateCustomMcpServer': 'maker:mcp:custom:update',
++  'maker.deleteCustomMcpServer': 'maker:mcp:custom:delete',
++  'maker.refreshCustomMcpCodex': 'maker:mcp:custom:refresh',
++  'maker.listMcpDuplicates': 'maker:mcp:duplicates:list',
++  'maker.chooseMcpDuplicate': 'maker:mcp:duplicates:choose',
++
++  'maker.schedule.list': 'maker:schedule:list',
++  'maker.schedule.get': 'maker:schedule:get',
++  'maker.schedule.create': 'maker:schedule:create',
++  'maker.schedule.update': 'maker:schedule:update',
++  'maker.schedule.delete': 'maker:schedule:delete',
++  'maker.schedule.pause': 'maker:schedule:pause',
++  'maker.schedule.resume': 'maker:schedule:resume',
++  'maker.schedule.runNow': 'maker:schedule:run-now',
++  'maker.schedule.listRuns': 'maker:schedule:list-runs',
++  'maker.schedule.deleteRun': 'maker:schedule:delete-run',
++  'maker.schedule.getInflightCount': 'maker:schedule:get-inflight-count',
++  'maker.schedule.getRuntimeState': 'maker:schedule:get-runtime-state',
++  'maker.schedule.listSidebarIndexRuns': 'maker:schedule:list-sidebar-index-runs',
++  'maker.schedule.getUnreadRunCount': 'maker:schedule:get-unread-count',
++  'maker.schedule.markRunRead': 'maker:schedule:mark-run-read',
++  'maker.schedule.markAllRunsRead': 'maker:schedule:mark-all-runs-read',
++  'maker.schedule.markScheduleRunsRead': 'maker:schedule:mark-schedule-runs-read',
++  'maker.schedule.groupDeliveryTargets': 'maker:schedule:group-delivery-targets',
++  'maker.schedule.groupDelivery': 'maker:schedule:group-delivery',
++
++  'dialogueWorkspace.get': 'dialogue-workspace:get',
++  'dialogueWorkspace.reset': 'dialogue-workspace:reset',
++  'buddyWorkspace.get': 'buddy-workspace:get',
++  'buddyWorkspace.reset': 'buddy-workspace:reset',
++  'projectsRoot.get': 'projects-root:get',
++  'projectsRoot.reset': 'projects-root:reset',
++  'taskExportDirectory.get': 'task-export-directory:get',
++  'localDb.databaseSizeWarning.getSettings': 'database-size-warning:get-settings',
++  'localDb.databaseSizeWarning.setSettings': 'database-size-warning:set-settings',
++  'localDb.databaseSizeWarning.resetSettings': 'database-size-warning:reset-settings',
++  'localDb.databaseSizeWarning.getStatus': 'database-size-warning:get-status',
++  'localDb.databaseSizeWarning.measure': 'database-size-warning:measure',
++  'maker.agent.getBinaryVersion': 'maker:agent:binary-version',
++  'maker.piKernel.getState': 'maker:agent:pi-kernel-state',
++
++  'localDb.bots.list': 'local-db:bots:list',
++  'localDb.bots.get': 'local-db:bots:get',
++  'localDb.bots.create': 'local-db:bots:create',
++  'localDb.bots.createCanonicalSession': 'local-db:bots:create-canonical-session',
++  'localDb.bots.ownsProject': 'local-db:bots:owns-project',
++  'localDb.bots.workbench.followScopes': 'local-db:bots:workbench:follow-scopes',
++  'localDb.bots.getModelChainSettings': 'local-db:bots:model-chain-settings-get',
++  'localDb.bots.setModelChainSettings': 'local-db:bots:model-chain-settings-set',
++  'localDb.bots.resetModelChainSettings': 'local-db:bots:model-chain-settings-reset',
++  'localDb.bots.readState.get': 'local-db:bots:read-state:get',
++  'localDb.bots.readState.update': 'local-db:bots:read-state:update',
++  'maker.imDefaultSettingsGet': 'maker:im-default-settings:get',
++  'maker.imDefaultSettingsSet': 'maker:im-default-settings:set',
++  'maker.imDefaultSettingsReset': 'maker:im-default-settings:reset',
++
++  'skillhub.sync': 'skillhub:sync',
++  'skillhub.listMarket': 'skillhub:list-market',
++  'skillhub.listCategories': 'skillhub:list-categories',
++  'skillhub.info': 'skillhub:info',
++  'skillhub.validateFrontmatter': 'skillhub:validate-frontmatter',
++  'skillhub.hasSnapshot': 'skillhub:has-snapshot',
++  'skillhub.getUsageSummary': 'skillhub:get-usage-summary',
++  'skillhub.getUsageDiagnosisContext': 'skillhub:get-usage-diagnosis-context',
++  'skillhub.getPublishedFiles': 'skillhub:get-published-files',
++  'skillhub.readPublishedFile': 'skillhub:read-published-file',
++  'skillhub.listPublishedVersions': 'skillhub:list-published-versions',
++
++  'maker.getGoalStatus': 'maker:goal:get-status',
++  'maker.setGoal': 'maker:goal:set',
++  'maker.getContextUsage': 'maker:get-context-usage',
++  'maker.getSessionContextWindowBounds': 'maker:get-context-window-bounds',
++  'maker.getSessionTurnActive': 'maker:session:turn-active',
++  'maker.listSessionBackgroundActivity': 'maker:session-background-activity:list',
++  'maker.getSessionBackgroundActivity': 'maker:session-background-activity',
++  'maker.listSessionBackgroundTasks': 'maker:session-background-tasks:list',
++  'maker.listSideChats': 'maker:side-chat:list:v1',
++  'localDb.messages.around': 'local-db:messages:around',
++  'localDb.sessions.resolveReferences': 'local-db:sessions:resolve-references',
++});
+diff --git a/apps/host/src/web-ipc-route.test.ts b/apps/host/src/web-ipc-route.test.ts
+new file mode 100644
+index 0000000000..ab58e88a5d
+--- /dev/null
++++ b/apps/host/src/web-ipc-route.test.ts
+@@ -0,0 +1,294 @@
++import assert from 'node:assert/strict';
++import { randomBytes } from 'node:crypto';
++import { once } from 'node:events';
++import test, { type TestContext } from 'node:test';
++import { HOST_IPC_DOCUMENT_POLICY, HOST_IPC_ENTRIES, hostIpcPath, type HostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry';
++import { createIpcError } from '../../desktop/src/shared/ipc-errors.js';
++import { createHostWriteAdmission, type ProfileHold } from './agent/profile-hold.js';
++import { createEventHub } from './events.mjs';
++import type { HostIpcBinding } from './ipc-bindings/index.js';
++import { addHostIpcReplyCheck } from './ipc-reply-checks.js';
++import { createHostIpcRoute } from './ipc-route.mjs';
++import { createHostServer } from './server.mjs';
++import { createHostService } from './service.mjs';
++import { createWebAuth } from './web-auth.mjs';
++import { WEB_IPC_OPERATIONS } from './web-ipc-operations.js';
++import { createHostWebIpcRoute } from './web-ipc-route.js';
++
++const owner = { dataOwnerId: 'account', ownerGeneration: 3 };
++const runtime = randomBytes(16).toString('hex');
++const body = { version: 1, runtime, operation: 'maker.schedule.getUnreadRunCount', owner, args: [] };
++const channels = Object.values(WEB_IPC_OPERATIONS);
++const request = {
++  body, caller: 'web:paired', headers: {}, signal: new AbortController().signal,
++  callerIsCurrent: () => true, isDraining: () => false, ownerReady: () => true, holdChanged: () => false,
++};
++
++function fixture(binding: HostIpcBinding = () => 7) {
++  const state = { owner: owner as HostIpcOwnerStamp | null, hold: null as ProfileHold | null, writes: 0, calls: 0 };
++  const invoke: HostIpcBinding = (args, ctx) => { state.calls++; return binding(args, ctx); };
++  const deps = {
++    bindings: Object.fromEntries(channels.map(channel => [channel, invoke])), webIpcRuntime: runtime,
++    readSessionOwnerStamp: () => state.owner, hostWriteRefusal: () => state.hold,
++    assertWritable: () => { state.writes++; }, captureReplyScope: () => undefined,
++  };
++  return { state, deps, route: createHostWebIpcRoute(deps) };
++}
++
++test('Web IPC requires a unique registered non-document binding per operation and write admission', () => {
++  const { deps } = fixture();
++  assert.equal(new Set(channels).size, channels.length);
++  for (const channel of channels) {
++    const entry = HOST_IPC_ENTRIES.find(item => item.channel === channel);
++    assert.ok(entry && !entry.nativeOnly && !entry.documentScope && !entry.documentScopeWhen, channel);
++    assert.equal(HOST_IPC_DOCUMENT_POLICY.documentScope(channel), null);
++  }
++  assert.throws(() => createHostWebIpcRoute({ ...deps, bindings: {} }), /Missing Web IPC binding/);
++  Reflect.deleteProperty(deps, 'assertWritable');
++  assert.throws(() => createHostWebIpcRoute(deps), /assertWritable/);
++});
++
++test('Web IPC never dispatches raw channels, document operations, native skills or provider routes', async () => {
++  const { route, state } = fixture();
++  for (const operation of [
++    'unknown', '__proto__', 'constructor', 'maker:schedule:get-unread-count', 'maker.schedule.listTemplates',
++    'taskExportDirectory.reset', 'localDb.orcaWorkflows.getByWorkerSession', 'skillhub.scan', 'skillhub.writeFile',
++    'skillhub.install', 'skillhub.pickLocal', 'maker:provider:presets', 'maker:provider:custom:create',
++    'maker:provider:custom:update', 'maker:provider:custom:delete', 'maker:provider:custom:disconnect',
++    'maker:provider:models-fetch', 'maker:provider:test-connection', 'maker:set-writable-dirs', 'ghosts:session-focused',
++  ]) {
++    const reply = await route.handle({ ...request, body: { ...body, operation } });
++    assert.equal(reply.status, 403, operation);
++    assert.equal(reply.body.error, 'PERMISSION_DENIED');
++  }
++  for (const operation of ['skillhub.getUsageSummary', 'skillhub.getUsageDiagnosisContext']) {
++    const args = [{ name: 'example', mdPath: '/example/SKILL.md' }];
++    assert.equal((await route.handle({ ...request, body: { ...body, operation, args } })).status, 403);
++  }
++  assert.equal(state.calls, 0);
++});
++
++test('Web IPC passes only a frozen local context and validates both write and read results', async () => {
++  const { route, state } = fixture((args, ctx) => {
++    assert.deepEqual(args, ['schedule']);
++    assert.ok(Object.isFrozen(ctx) && Object.isFrozen(ctx.owner));
++    assert.equal(ctx.caller, 'local');
++    assert.deepEqual(ctx.owner, owner);
++    for (const key of ['callerDocument', 'nativeHostInstance', 'paging', 'focus', 'platformClient', 'deletionTransport'])
++      assert.ok(!(key in ctx));
++  });
++  const reply = await route.handle({ ...request, body: { ...body, operation: 'maker.schedule.delete', args: ['schedule'] } });
++  assert.equal(reply.status, 200);
++  assert.deepEqual(reply.body, {});
++  assert.equal(state.writes, 1);
++  for (const handler of [() => 'private-result', () => { throw new Error('private-handler'); }]) {
++    const failed = await fixture(handler).route.handle(request);
++    assert.equal(failed.status, 500);
++    assert.equal(failed.body.error, 'INTERNAL');
++    assert.doesNotMatch(JSON.stringify(failed.body), /private/);
++  }
++  const typed = await fixture(() => { throw createIpcError('NOT_FOUND', 'Missing schedule'); }).route.handle(request);
++  assert.equal(typed.status, 404);
++  assert.equal(typed.body.error, 'NOT_FOUND');
++});
++
++test('Web IPC fences stale success and error replies at handler completion and immediately before send', async () => {
++  for (const race of ['owner', 'abort', 'hold', 'scope', 'registered', 'weak', 'prepare', 'runtime', 'failure']) {
++    const controller = new AbortController();
++    let current = true;
++    const { deps, state } = fixture(async (_, ctx) => {
++      if (race === 'registered') ctx.registerReplyCheck?.(() => current);
++      if (race === 'weak') addHostIpcReplyCheck(ctx, () => current);
++      if (race === 'prepare') ctx.checkBeforeReply?.(async () => { state.owner = null; return () => {}; });
++      await Promise.resolve();
++      if (race === 'failure') throw createIpcError('NOT_FOUND', 'private');
++      return 7;
++    });
++    const route = createHostWebIpcRoute({ ...deps, captureReplyScope: () => race === 'scope' ? () => current : undefined });
++    let draining = false;
++    const pending = route.handle({ ...request, signal: controller.signal, isDraining: () => draining });
++    assert.equal(state.calls, 1);
++    current = false;
++    if (race === 'owner' || race === 'failure') state.owner = { ...owner, ownerGeneration: 4 };
++    if (race === 'abort') controller.abort();
++    if (race === 'hold') state.hold = 'HOST_PROFILE_IN_USE_BY_DESKTOP';
++    const reply = await pending;
++    if (race === 'runtime') {
++      assert.equal(reply.status, 200);
++      draining = true;
++      assert.equal(reply.finalizeReply?.().body.reason, 'HOST_OWNER_WRITE_DRAINING');
++    } else {
++      assert.equal(reply.status, race === 'abort' ? 499 : 409, race);
++      assert.equal(reply.body.error, race === 'abort' ? 'ABORTED' : race === 'hold' ? 'PRECONDITION_FAILED' : 'OWNER_CHANGED');
++      assert.ok(!('result' in reply.body));
++      assert.doesNotMatch(JSON.stringify(reply.body), /private/);
++    }
++  }
++});
++
++async function listen(t: TestContext, handler?: HostIpcBinding) {
++  const { deps, route, state } = fixture(handler);
++  const webAuth = createWebAuth();
++  const events = createEventHub();
++  const token = randomBytes(32).toString('hex');
++  const bearer = { authorization: `Bearer ${token}` };
++  const cookie = { cookie: `cindy_host_web=${webAuth.exchange(webAuth.pair())}` };
++  const ipcRoute = createHostIpcRoute({
++    entries: HOST_IPC_ENTRIES.filter(entry => Object.hasOwn(deps.bindings, entry.channel)),
++    bindings: deps.bindings, assertWritable: deps.assertWritable, readOwnerStamp: () => owner,
++  });
++  const server = createHostServer({
++    token, instanceId: 'instance', ipcRoute, webAuth, events, webIpcRoute: route, webIpcRuntime: runtime,
++    getAuthState: () => owner, readSessionOwnerStamp: deps.readSessionOwnerStamp, isOwnerReady: () => !!state.owner,
++    requiresNativeOwnerEvent: (event: { type: string }) => event.type === 'terminal_data',
++  });
++  t.after(() => { server.closeAllConnections(); server.close(); });
++  server.listen(0, '127.0.0.1');
++  await once(server, 'listening');
++  const address = server.address();
++  assert.ok(address && typeof address !== 'string');
++  const base = `http://127.0.0.1:${address.port}`;
++  async function post(value: unknown, headers: Record<string, string> = bearer, path = '/api/web-ipc') {
++    const response = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers },
++      body: typeof value === 'string' ? value : JSON.stringify(value), signal: AbortSignal.timeout(5000) });
++    assert.equal(response.headers.get('cache-control'), 'no-store');
++    return { status: response.status, body: await response.json() as Record<string, unknown> };
++  }
++  return { post, base, bearer, cookie, state, events, webAuth, server };
++}
++
++test('Web IPC accepts paired cookies and loopback bearers without extending native IPC access', async t => {
++  const { post, bearer, cookie, state, webAuth } = await listen(t);
++  for (const lane of [cookie, bearer]) {
++    assert.deepEqual(await post(body, lane), { status: 200, body: { result: 7 } });
++    assert.deepEqual((await post({}, lane, '/api/auth/state')).body, { ...owner, webIpcRuntime: runtime });
++  }
++  assert.equal((await post(body, cookie, hostIpcPath('maker:schedule:get-unread-count'))).status, 403);
++  for (const header of ['x-cindy-host-instance', 'x-cindy-host-ipc-contract', 'x-cindy-host-ipc-caller-document',
++    'x-cindy-host-ipc-focus', 'x-cindy-ipc-contract', 'x-cindy-ipc-document', 'x-cindy-ipc-focus']) {
++    const reply = await post(body, { ...bearer, [header]: 'instance' });
++    assert.equal(reply.status, 403, header);
++    assert.equal(reply.body.error, 'PERMISSION_DENIED');
++  }
++  webAuth.clear();
++  for (const lane of [cookie, {}]) {
++    const reply = await post(body, lane);
++    assert.equal(reply.status, 401);
++    assert.equal(reply.body.error, 'UNAUTHORIZED');
++  }
++  assert.equal(state.calls, 2);
++  assert.equal(state.writes, 0);
++});
++
++test('Web IPC accepts exactly 64 KiB of JSON and rejects one additional byte', async t => {
++  const { post, state } = await listen(t);
++  const padded = JSON.stringify(body).padEnd(64 * 1024);
++  assert.equal((await post(padded)).status, 200);
++  assert.equal((await post(padded + ' ')).status, 413);
++  assert.equal(state.calls, 1);
++});
++
++test('Web IPC admits writes only after the owner drain ends', async t => {
++  const { post, state } = await listen(t, () => undefined);
++  const change = { ...body, operation: 'maker.schedule.delete', args: ['schedule'] };
++  state.hold = createHostWriteAdmission(() => null, () => true).reason();
++  assert.equal((await post(change)).body.reason, 'HOST_OWNER_WRITE_DRAINING');
++  assert.equal(state.calls, 0);
++  state.hold = null;
++  assert.deepEqual(await post(change), { status: 200, body: {} });
++  assert.equal(state.writes, 1);
++});
++
++test('Web IPC rejects malformed, stale and held requests before dispatch', async t => {
++  const { post, state, bearer, server } = await listen(t);
++  for (const invalid of ['{', null, [], { version: 2 }, { ...body, version: 2 }, { ...body, extra: 1 },
++    { ...body, owner: undefined }, { ...body, owner: { ...owner, extra: 1 } }, { ...body, owner: { ...owner, dataOwnerId: null } },
++    { ...body, owner: { ...owner, ownerGeneration: -1 } }, { ...body, args: {} }, { ...body, args: [1] }]) {
++    const reply = await post(invalid);
++    assert.equal(reply.status, 400);
++    assert.equal(reply.body.error, 'INVALID_PARAMS');
++  }
++  assert.equal((await post(body, { ...bearer, 'content-type': 'text/plain' })).status, 415);
++  for (const change of [{ runtime: 'previous' }, { owner: { ...owner, dataOwnerId: 'other' } }, { owner: { ...owner, ownerGeneration: 4 } }]) {
++    const reply = await post({ ...body, ...change });
++    assert.equal(reply.status, 409);
++    assert.equal(reply.body.error, 'runtime' in change ? 'WEB_IPC_RUNTIME_STALE' : 'OWNER_CHANGED');
++  }
++  state.owner = null;
++  assert.equal((await post(body)).body.error, 'OWNER_CHANGED');
++  state.owner = owner;
++  state.hold = 'HOST_PROFILE_IN_USE_BY_DESKTOP: busy';
++  for (const reason of ['HOST_PROFILE_IN_USE_BY_DESKTOP', 'HOST_OWNER_WRITE_DRAINING']) {
++    if (reason === 'HOST_OWNER_WRITE_DRAINING') { state.hold = null; server.freezeOwnerRequests(); }
++    const reply = await post(body);
++    assert.equal(reply.status, 409);
++    assert.equal(reply.body.error, 'PRECONDITION_FAILED');
++    assert.equal(reply.body.reason, reason);
++  }
++  assert.equal(state.calls, 0);
++});
++
++test('revoking a paired caller aborts the binding and suppresses the result', async t => {
++  let aborted = false;
++  const { post, webAuth, cookie } = await listen(t, (_, ctx) => {
++    webAuth.clear();
++    aborted = ctx.signal.aborted;
++    return 7;
++  });
++  const reply = await post(body, cookie);
++  assert.ok(aborted);
++  assert.equal(reply.status, 401);
++  assert.equal(reply.body.error, 'UNAUTHORIZED');
++});
++
++test('Web SSE checks the subscription, stamped frames, memory values and replay without exposing native events', async t => {
++  const { base, cookie, events, state } = await listen(t);
++  const prior = { ...owner, ownerGeneration: 2 };
++  events.publish({ type: 'schedule_event', event: 'private', ownerStamp: prior });
++  events.publish({ type: 'schedule_event', event: 'replay', ownerStamp: owner });
++  const response = await fetch(`${base}/events?since=0`, { headers: cookie, signal: AbortSignal.timeout(5000) });
++  assert.equal(response.status, 200);
++  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
++  t.after(() => reader.cancel());
++  const pushes = ['database-size-warning:changed', 'usage:today-spend-changed', 'usage:today-tokens-changed',
++    'usage:model-pricing-changed', 'usage:reference-model-pricing-changed', 'maker:mcp:changed',
++    'maker:pi-packages:changed', 'maker:plugin-engines-changed', 'skillhub:local-state-changed', 'skillhub:usage-analytics-refreshed'];
++  for (const channel of pushes) {
++    events.publish({ type: 'plugin_push', channel, ownerStamp: prior, payload: 'private' });
++    events.publish({ type: 'plugin_push', channel, ownerStamp: owner, payload: 'public' });
++  }
++  events.publish({ type: 'settings_changed', domain: 'memory', value: prior });
++  events.publish({ type: 'settings_changed', domain: 'memory', value: owner });
++  events.publish({ type: 'plugin_push', channel: 'database-size-warning:changed', payload: 'live' });
++  events.publish({ type: 'terminal_data', ownerStamp: owner, chunk: 'private' });
++  state.owner = prior;
++  events.publish({ type: 'schedule_event', event: 'private', ownerStamp: prior });
++  events.publish({ type: 'plugin_push', channel: 'usage:model-pricing-changed', payload: 'private' });
++  events.publish({ type: 'auth_changed', marker: 'finished' });
++  let data = '';
++  while (!data.includes('finished')) {
++    const next = await reader.read();
++    assert.ok(!next.done);
++    data += next.value;
++  }
++  assert.doesNotMatch(data, /private/);
++  const frames = data.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
++  assert.deepEqual(frames.filter(frame => frame.payload === 'public').map(frame => frame.channel), pushes);
++  assert.deepEqual(frames.filter(frame => frame.domain === 'memory').map(frame => frame.value), [owner]);
++  assert.ok(frames.some(frame => frame.event === 'replay' && frame.ownerStamp.ownerGeneration === owner.ownerGeneration));
++  assert.ok(frames.some(frame => frame.payload === 'live'));
++});
++
++test('session updates unpack a nested deleteTarget and preserve top-level precedence', async () => {
++  const calls: unknown[] = [];
++  const service = createHostService({ updateSession: (...args: unknown[]) => { calls.push(args); } });
++  const patch = { status: 'deleted', deleteTarget: 'side-chat' };
++  await service('/api/sessions/update', { sessionId: 'session', patch });
++  await service('/api/sessions/update', { sessionId: 'session', patch, deleteTarget: 'task' });
++  await service('/api/sessions/update', { sessionId: 'session', patch: { title: 'title' } });
++  assert.deepEqual(calls, [
++    ['session', { status: 'deleted' }, { deleteTarget: 'side-chat' }],
++    ['session', { status: 'deleted' }, { deleteTarget: 'task' }],
++    ['session', { title: 'title' }, undefined],
++  ]);
++});
+diff --git a/apps/host/src/web-ipc-route.ts b/apps/host/src/web-ipc-route.ts
+new file mode 100644
+index 0000000000..8a400664e0
+--- /dev/null
++++ b/apps/host/src/web-ipc-route.ts
+@@ -0,0 +1,177 @@
++import type { IncomingHttpHeaders } from 'node:http';
++import {
++  HOST_INSTANCE_HEADER, HOST_IPC_CALLER_DOCUMENT_HEADER, HOST_IPC_CONTRACT_HEADER, HOST_IPC_DOCUMENT_POLICY,
++  HOST_IPC_ENTRIES, HOST_IPC_FOCUS_CHANNEL, HOST_IPC_FOCUS_HEADER, PROFILE_UPDATE_CHANNEL,
++  checkHostIpcArgs, checkHostIpcValue, hostIpcAccessForArgs, isCompanionCloudChannel, isHostIpcOwnerStamp,
++  isOwnerLocationChooser, matchesHostIpcOwnerStamp, type HostIpcEntry, type HostIpcOwnerStamp,
++} from '@cindy/maker-shared/host-ipc-registry';
++import { isNativeImBindingChannel } from '../../desktop/src/shared/imClientControl.js';
++import { isModelPageChannel } from '../../desktop/src/shared/officialModelPaging.js';
++import type { ProfileHold } from './agent/profile-hold.js';
++import type { HostIpcBinding, HostIpcHandlerContext } from './ipc-bindings/index.js';
++import { getHostIpcReplyChecks } from './ipc-reply-checks.js';
++import { HostIpcOwnerScopeChangedError, parseTypedError, typedErrorStatus } from './typed-error.mjs';
++import { WEB_IPC_OPERATIONS } from './web-ipc-operations.js';
++
++const nativeHeaders = [
++  HOST_INSTANCE_HEADER, HOST_IPC_CONTRACT_HEADER, HOST_IPC_CALLER_DOCUMENT_HEADER, HOST_IPC_FOCUS_HEADER,
++  'x-cindy-host-ipc-contract', 'x-cindy-host-ipc-caller-document', 'x-cindy-host-ipc-focus',
++];
++const excluded = new Set([
++  PROFILE_UPDATE_CHANNEL, HOST_IPC_FOCUS_CHANNEL,
++  'maker:provider:presets', 'maker:provider:models-fetch', 'maker:provider:test-connection',
++  'skillhub:pick-destination', 'skillhub:pick-local', 'skillhub:install', 'skillhub:cancel-install',
++  'skillhub:uninstall', 'skillhub:retry-uninstall-cleanup', 'skillhub:import-local',
++  'skillhub:scan', 'skillhub:set-enabled', 'skillhub:read-skill', 'skillhub:read-sibling-file',
++  'skillhub:read-raw', 'skillhub:list-children', 'skillhub:write-file', 'skillhub:rename-local',
++  'skillhub:compare-published', 'skillhub:get-folder-hash', 'skillhub:get-snapshot-diff',
++]);
++
++interface WebIpcDeps {
++  webIpcRuntime: string;
++  bindings: Record<string, HostIpcBinding>;
++  captureReplyScope(channel: string): (() => boolean) | undefined;
++  readSessionOwnerStamp(): HostIpcOwnerStamp | null;
++  hostWriteRefusal(): ProfileHold | null;
++  assertWritable(): void;
++}
++
++interface WebCaller {
++  caller: string | null;
++  headers: IncomingHttpHeaders;
++  signal: AbortSignal;
++  callerIsCurrent(): boolean;
++  isDraining(): boolean;
++  ownerReady(): boolean;
++  holdChanged(): boolean;
++}
++
++type Reply = { status: number; body: Record<string, unknown>; finalizeReply?: () => Reply };
++
++function reject(status: number, error: string, message: string, reason?: string): Reply {
++  return { status, body: { error, message, ...(reason && { reason }) } };
++}
++
++const denied = () => reject(403, 'PERMISSION_DENIED', 'Web operation denied');
++const ownerChanged = () => reject(409, 'OWNER_CHANGED', 'Active account changed');
++const invalid = () => reject(400, 'INVALID_PARAMS', 'Invalid Web IPC request');
++const internal = () => reject(500, 'INTERNAL', 'Host operation failed');
++
++function handlerFailure(error: unknown): Reply {
++  if (error instanceof HostIpcOwnerScopeChangedError) return ownerChanged();
++  const typed = parseTypedError(error);
++  if (!typed) return internal();
++  const status = typedErrorStatus(typed.code);
++  return reject(status ?? 500, typed.code, status ? typed.message : 'Host operation failed', typed.reason);
++}
++
++function bindOperations(deps: WebIpcDeps) {
++  const registry = new Map(HOST_IPC_ENTRIES.map(entry => [entry.channel, entry]));
++  if (registry.size !== HOST_IPC_ENTRIES.length) throw new Error('Duplicate Host IPC channel');
++  const operations = new Map<string, { entry: HostIpcEntry; binding: HostIpcBinding }>();
++  const channels = new Set<string>();
++  for (const [id, channel] of Object.entries(WEB_IPC_OPERATIONS)) {
++    const entry = registry.get(channel);
++    if (!entry || entry.nativeOnly || entry.ipcKind === 'event' || !entry.audience.includes('local')
++      || entry.documentScope !== undefined || entry.documentScopeWhen !== undefined
++      || HOST_IPC_DOCUMENT_POLICY.documentScope(channel) !== null || isOwnerLocationChooser(channel)
++      || isNativeImBindingChannel(channel) || isCompanionCloudChannel(channel) || isModelPageChannel(channel)
++      || excluded.has(channel) || channel.startsWith('maker:provider:custom:')) {
++      throw new Error(`Forbidden Web IPC channel ${channel}`);
++    }
++    if (operations.has(id) || channels.has(channel)) throw new Error(`Duplicate Web IPC operation ${id}`);
++    if (!Object.hasOwn(deps.bindings, channel) || typeof deps.bindings[channel] !== 'function')
++      throw new Error(`Missing Web IPC binding ${channel}`);
++    if (entry.access !== 'read' && typeof deps.assertWritable !== 'function')
++      throw new Error('Web IPC writes require assertWritable');
++    channels.add(channel);
++    operations.set(id, { entry, binding: deps.bindings[channel] });
++  }
++  return operations;
++}
++
++export function createHostWebIpcRoute(deps: WebIpcDeps) {
++  const operations = bindOperations(deps);
++  function refusal(request: WebCaller): Reply | undefined {
++    if (!request.caller || !request.callerIsCurrent()) return reject(401, 'UNAUTHORIZED', 'Session unavailable');
++    if ((!request.caller.startsWith('web:') && !request.caller.startsWith('local-api:'))
++      || nativeHeaders.some(header => request.headers[header] !== undefined)) return denied();
++    if (request.signal.aborted) return reject(499, 'ABORTED', 'Request aborted');
++    if (request.isDraining()) return reject(409, 'PRECONDITION_FAILED', 'Active account is changing', 'HOST_OWNER_WRITE_DRAINING');
++    const held = deps.hostWriteRefusal();
++    if (held || request.holdChanged()) {
++      const reason = held && typeof held !== 'string' ? held.reason : 'HOST_PROFILE_IN_USE_BY_DESKTOP';
++      return reject(409, 'PRECONDITION_FAILED', 'Profile unavailable', reason);
++    }
++    if (!request.ownerReady()) return ownerChanged();
++  }
++
++  async function handle(request: WebCaller & { body: Record<string, unknown> }): Promise<Reply> {
++    const refused = refusal(request);
++    if (refused) return refused;
++    const { body, signal } = request;
++    if (!body || typeof body !== 'object' || Array.isArray(body)) return invalid();
++    const { version, runtime, operation, owner, args } = body;
++    if (Object.keys(body).length !== 5 || version !== 1 || typeof runtime !== 'string' || typeof operation !== 'string'
++      || !Array.isArray(args) || !isHostIpcOwnerStamp(owner) || !owner.dataOwnerId?.trim() || Object.keys(owner).length !== 2) return invalid();
++    const target = operations.get(operation);
++    if (!target) return denied();
++    const { entry, binding } = target;
++    if (checkHostIpcArgs(entry, args)) return invalid();
++    if ((entry.channel === 'skillhub:get-usage-summary' || entry.channel === 'skillhub:get-usage-diagnosis-context')
++      && args[0]?.mdPath !== undefined) return denied();
++
++    const stamp = Object.freeze({ dataOwnerId: owner.dataOwnerId, ownerGeneration: owner.ownerGeneration });
++    const admissionFailure = () => {
++      const blocked = refusal(request);
++      if (blocked) return blocked;
++      if (runtime !== deps.webIpcRuntime) return reject(409, 'WEB_IPC_RUNTIME_STALE', 'Host runtime changed');
++      if (!matchesHostIpcOwnerStamp(deps.readSessionOwnerStamp(), stamp)) return ownerChanged();
++    };
++    const stale = admissionFailure();
++    if (stale) return stale;
++    const checks: Array<() => boolean> = [];
++    let prepare: (() => Promise<() => void>) | undefined;
++    const ctx: HostIpcHandlerContext = Object.freeze({
++      caller: 'local', signal, owner: stamp,
++      registerReplyCheck(check: () => boolean) { checks.push(check); },
++      checkBeforeReply(check: () => Promise<() => void>) { prepare = check; },
++      assertCallerAuthorized() {
++        if (admissionFailure()) throw new Error('Web caller unavailable');
++      },
++    });
++    const checkScope = () => {
++      const blocked = admissionFailure();
++      if (blocked) return blocked;
++      try {
++        const extra = getHostIpcReplyChecks(ctx);
++        if (!checks.every(check => check()) || (extra && ![...extra].every(check => check()))) return ownerChanged();
++      } catch { return ownerChanged(); }
++    };
++    let reply: Reply;
++    let checkReply: (() => void) | undefined;
++    try {
++      if (hostIpcAccessForArgs(entry, args) !== 'read') deps.assertWritable();
++      const scope = deps.captureReplyScope(entry.channel);
++      if (scope) checks.push(scope);
++      const result = await binding(args, ctx);
++      reply = checkHostIpcValue(entry.result, result, 'result') ? internal()
++        : { status: 200, body: result === undefined ? {} : { result } };
++    } catch (error) { reply = handlerFailure(error); }
++    if (prepare) {
++      const changed = checkScope();
++      if (changed) return changed;
++      try { checkReply = await prepare(); }
++      catch (error) { reply = handlerFailure(error); }
++    }
++    const finalizeReply = () => {
++      const failure = checkScope();
++      if (failure) return failure;
++      try { checkReply?.(); } catch (error) { return handlerFailure(error); }
++      return reply;
++    };
++    const checked = finalizeReply();
++    return checked === reply ? { ...reply, finalizeReply } : checked;
++  }
++  return { refusal, handle };
++}
+diff --git a/scripts/__tests__/host-server-hold-classification.test.mjs b/scripts/__tests__/host-server-hold-classification.test.mjs
+index 76efd57a19..3d64cc92ba 100644
+--- a/scripts/__tests__/host-server-hold-classification.test.mjs
++++ b/scripts/__tests__/host-server-hold-classification.test.mjs
+@@ -22,6 +22,7 @@ test('every path server.mjs answers itself is classified for a desktop hold', ()
+     '/api/auth/enter-local': 'refused: the local transition holds a profile write admission lease and re-checks it before every profile read and write',
+     '/api/auth/exit-local': 'refused: same local transition admission as /api/auth/enter-local',
+     '/api/auth/logout': 'exception: sign-out updates the shared account vault under its cross-process lock',
++    '/api/web-ipc': 'refused: all operations check profile hold and owner drain before dispatch and reply',
+     '/api/sessions/create': 'refused: SSH creation checks write admission before committing; otherwise uses the service creation gate',
+     '/api/input/enqueue': 'refused: the queue checks write admission before accepting input, including SSH input',
+     '/api/im/regional-handover': 'refused: handover mutations and preflight check profile write admission and hold generation (imRegionalHandover); query returns committed receipts while delivery remains current',
