@@ -65,6 +65,8 @@
 
 ## 后端开放 API（`/var/run/trim_open_gateway_apiscope.socket` + `TRIM_API_TOKEN`）
 
+Socket 权限采用 POSIX ACL（2026-12-19 实测：`user::rwx`, `group:TrimApiUsers:rw-`, `other::---`）；安装应用后包用户会被系统加入 `TrimApiUsers` 附加组（如 `groups=AppUsers,TrimApiUsers,cindy`）。
+
 | 接口 | 结果 |
 |---|---|
 | `trim.file.convertPath` | ok：`/vol1/1000` → 「存储空间 1/cindy-fnos 的文件」；`/vol1/@appshare/<app>` → 「存储空间 1/应用文件/<app>」 |
@@ -101,7 +103,8 @@
 |---|---|
 | 应用中心「手动安装 → 从电脑上传」升级 | 可行（由人在界面上操作）：版本 0.1.4 → 0.1.5，`TRIM_PKGVAR` 中的数据、`TRIM_PKGETC` 中的凭据密钥（内容和修改时间都不变）、登录状态、已保存的供应商和会话全部保留；停止到重新启动约 17 秒 |
 | `fnos-cli app install-fpk` 覆盖安装更高版本 | 失败，错误码 `10236`「应用已存在」（2026-11-15）；`app update` 只能从应用中心来源下载 |
-| `fnos-cli app uninstall` | 没有 `--dry-run`，执行即卸载 |
+| `fnos-cli app uninstall` | 没有 `--dry-run`，执行即卸载；且当 FPK 包含 `wizard/uninstall` 卸载向导时，当前 `fnos-cli` 不支持向 `app uninstall` 传递 `--custom-parameters`，会直接报错要求在应用中心界面卸载（2026-12-19 实测） |
+| 应用中心图形界面卸载向导（`wizard_remove_data=keep`，2026-12-19） | 在 `0.3.0 -> 0.3.1 -> 0.3.2` 重装中实测：默认选中「保留，重新安装时继续使用（推荐）」完成卸载后再装新版，登录态、本地数据库、对话历史与用量统计均完整保留 |
 | `fnos-cli power reboot` | 一次重启后 VM 黑屏 6 分钟以上，网络不通、QEMU 进程持续高负载；UTM 强制断电后重新开机，61 秒后网页可访问。关机日志不持久（重启后 `journalctl -b -1` 为空），原因无从查起。应用的停止脚本在关机开始 6 秒内被调用，Cindy 的停止流程最长约 31 秒，可以排除 |
 | 强制断电后开机 | 应用自动启动，登录状态、凭据、已保存的供应商都保留 |
 
@@ -149,5 +152,5 @@
 - `pickUserFile` / `authorizeUserFile`
 - 主题/语言事件 `$on('os/theme' | 'os/language')`
 - 更长时间（10 分钟以上）的 SSE 空闲
-- 卸载：`fnos-cli app uninstall` 后 `TRIM_PKGVAR`、`TRIM_PKGETC` 中的数据和凭据密钥**保留**，重新安装后沿用（2026-11-15）；`@apphome`、`@appshare`、`@appmeta` 下的应用目录也会留下。干净重装要用 sudo 删除这五个目录。界面卸载及 `uninstall_init` 向导的行为尚未测试
+- 卸载：无卸载向导时 `fnos-cli app uninstall` 会保留 `TRIM_PKGVAR`、`TRIM_PKGETC`、`@apphome`、`@appshare`、`@appmeta` 目录（2026-11-15）；含 `wizard/uninstall` 时，图形界面默认 `keep` 保留路径已实测走通（2026-12-19），**`delete` 永久删除路径**尚未在图形界面实测
 - x86 真机上的差异

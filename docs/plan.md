@@ -44,6 +44,8 @@
 | Host 本地模式（无账号） | Host 拒绝在无账号时启动 Runtime | [#10601](https://github.com/makecindy/cindy/issues/10601)，作为后续可选能力；网页端死入口已由 [#11049](https://github.com/makecindy/cindy/pull/11049) 合入 |
 | `v0.1.192` Web shim 兼容 | 本地补丁 `0008` 修复启动黑幕死锁与「状态与设备」`deviceLink.getPeerLinks` / `getWolStatus` 崩溃 | 待提上游 issue |
 | Linux 仅穿越祖先目录 | 本地补丁 `0009` 为 `openMaintenanceDirectory` 在 Linux 祖先目录 `EACCES` 时回退 `O_PATH`（解决飞牛 `/vol1` `0000 root:root` 导致登录后 `HOST_DATABASE_UNAVAILABLE`） | 待提上游 issue |
+| Host Web IPC 桥接 | 本地补丁 `0010` 新增显式白名单 `POST /api/web-ipc`（暴露 168 个非原生 Host 绑定）、Web SSE 归属过滤及 `/api/sessions/update` `patch.deleteTarget` 拆包 | 待提上游 issue |
+| Web shim 全设置页对齐 | 本地补丁 `0011` 接入 168 个 Web IPC 操作，修复计费/语音/存储/Pi扩展/SSH密钥崩溃、旧插件恢复横幅、Pi-only `/api/capabilities` 404 及桌面专属降级形状 | 待提上游 issue |
 
 `X-Frame-Options`、Host 头校验这类问题由 Adapter 的反向代理处理（这是反向代理的正常职责），不需要上游改动。
 
@@ -83,7 +85,7 @@
 - 右键文件「交给 Cindy」与 `/_fnos/handoff` 交接页。
 - 卸载向导（默认保留数据与凭据）、`TRIM_TEMP_LOGFILE` 可读启动报错、严格 CSP、Cindy 官方 Logo。
 
-**进展（2026-12-19）**：全部代码与 178 项本地自动化测试已完成，`cindy 0.3.0` 已在 `fnOS-dev` 上完成官方 Logo、免重登升级保留、严格 CSP、主界面与交接页的真浏览器验证（见 [证据](evidence/2026-12-19-p2-native-integration-and-ci.md)）；剩余几项交互与 ext4 体积实测见 [TODO.md](../TODO.md)。
+**进展（2026-12-19）**：全部代码与 178 项主仓测试、165 项上游 Host 核心回归/契约测试已完成，`cindy 0.3.2` 已在 `fnOS-dev` 上完成官方 Logo、图形界面保留数据卸载重装、严格 CSP、全部 18 个设置页与主侧栏视图（0 崩溃 / 0 console error / 0 未捕获异常 / 真实写路径持久化）以及交接页的真浏览器验证（见 [P2 证据](evidence/2026-12-19-p2-native-integration-and-ci.md) 与 [全设置页证据](evidence/2026-12-19-web-ipc-and-settings-parity.md)）；剩余几项交互与 ext4 体积实测见 [TODO.md](../TODO.md)。
 
 ### P3 · 真机验收与发布
 

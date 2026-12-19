@@ -170,7 +170,7 @@ F app install-fpk build/fpk/cindy-<版本>-amd64.fpk --volume-id 1 \
 - 默认使用 Cindy 原版网页登录（`patches/0005`），`CINDY_FNOS_ADAPTER_LOGIN=1` 才启用 Adapter 的命令行登录包装页。
 - 打包时检查首页引用的脚本和链接、`shim.js`、品牌图和 `fnos-bridge.js`。`@trimjs/web-app` 缓存缺失时尝试通过 npm 获取，离线时若 SDK 不可用，打包会告警，原生能力会降级。
 - 升级已安装的应用只能在应用中心「手动安装 → 从电脑上传」，由人在界面上操作（`install-fpk` 不能覆盖安装，见平台笔记）。
-- 已安装时 `install-fpk` 会报 10236「应用已存在」，要先 `F app uninstall cindy --yes`。卸载后数据目录仍会保留，干净重装还要用 sudo 删除 `@appdata`、`@appconf`、`@apphome`、`@appshare`、`@appmeta` 下的 `cindy`（见平台笔记），然后执行 `sudo fstrim -av`。
+- 已安装时 `install-fpk` 会报 10236「应用已存在」。由于本包包含 `wizard/uninstall` 卸载向导，当前 `fnos-cli app uninstall` 不支持传 `--custom-parameters`，需在应用中心图形界面点击卸载（默认保留数据与凭据）；若需干净重装，可在卸载向导选「永久删除」，或手动用 sudo 删除 `@appdata`、`@appconf`、`@apphome`、`@appshare`、`@appmeta` 下的 `cindy`（见平台笔记）并执行 `sudo fstrim -av`。
 
 ### 在 VM 上直接查询 Host
 
