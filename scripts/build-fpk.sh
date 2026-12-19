@@ -14,18 +14,28 @@ set -euo pipefail
 ARCH=${1:-arm64}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 VERSION=${CINDY_FNOS_VERSION:-0.1.0}
-PLATFORM=$([[ $ARCH == amd64 ]] && echo x86 || echo arm)   # fnOS manifest platform names
+case "$ARCH" in
+  amd64) PLATFORM=x86 ;;
+  arm64) PLATFORM=arm ;;
+  *) echo "Expected amd64 or arm64, got $ARCH" >&2; exit 1 ;;
+esac
+LOGIN=${CINDY_FNOS_ADAPTER_LOGIN:-0}
+if [[ $LOGIN != 0 && $LOGIN != 1 ]]; then
+  echo "CINDY_FNOS_ADAPTER_LOGIN must be 0 or 1" >&2
+  exit 1
+fi
 TARBALL=$ROOT/build/host/cindy-host-linux-$ARCH.tar.gz
 OUT=$ROOT/build/fpk
 STAGE=$OUT/cindy
 
 [[ -f $TARBALL ]] || { echo "Missing $TARBALL; run scripts/build-host.sh $ARCH first." >&2; exit 1; }
 [[ -f $ROOT/adapter/server.mjs ]] || { echo "Missing adapter/server.mjs." >&2; exit 1; }
+[[ -s $ROOT/bridge/fnos-bridge.js ]] || { echo "Missing or empty bridge/fnos-bridge.js." >&2; exit 1; }
 
 rm -rf "$STAGE" && mkdir -p "$OUT"
 cp -R "$ROOT/fpk" "$STAGE"
 find "$STAGE" -name .gitkeep -delete
-if [[ ${CINDY_FNOS_ADAPTER_LOGIN:-0} == 0 ]]; then
+if [[ $LOGIN == 0 ]]; then
   # Without CINDY_FNOS_MAIN the adapter has no sign-in command and turns its page off.
   sed -i.bak 's/ CINDY_FNOS_MAIN="${SELF}"//' "$STAGE/cmd/main" && rm "$STAGE/cmd/main.bak"
   grep -q CINDY_FNOS_MAIN "$STAGE/cmd/main" && { echo "Could not remove CINDY_FNOS_MAIN from cmd/main." >&2; exit 1; }
@@ -35,10 +45,7 @@ sed -e "s/@VERSION@/$VERSION/" -e "s/@PLATFORM@/$PLATFORM/" "$ROOT/fpk/manifest"
 # Host release (already pruned by build-host.sh) and the adapter, without its tests.
 mkdir -p "$STAGE/app/host" "$STAGE/app/adapter"
 tar -xzf "$TARBALL" -C "$STAGE/app/host" --strip-components=1
-if ! grep -q 'src="/app/cindy/assets/' "$STAGE/app/host/resources/web/index.html"; then
-  echo "Host renderer index.html was not built with CINDY_WEB_BASE=/app/cindy/ (rebuild Host first)." >&2
-  exit 1
-fi
+python3 "$ROOT/scripts/lib/check-renderer.py" "$STAGE/app/host/resources/web"
 rsync -a --exclude test --exclude '*.test.mjs' "$ROOT/adapter/" "$STAGE/app/adapter/"
 chmod +x "$STAGE/cmd/"* "$STAGE/app/host/cindy-host" "$STAGE/app/host/bin/node"
 
@@ -47,8 +54,10 @@ chmod +x "$STAGE/cmd/"* "$STAGE/app/host/cindy-host" "$STAGE/app/host/bin/node"
 # during sign-in, so copy them under stable names for adapter/lib/brand.mjs.
 mkdir -p "$STAGE/app/adapter/brand"
 for name in hero@2x wordmark@2x wordmark-dark@2x slogan@2x slogan-dark@2x; do
-  src=$(ls "$STAGE/app/host/resources/web/assets/$name"-*.png "$STAGE/app/host/resources/web/assets/$name"-*.webp 2>/dev/null | head -n1 || true)
-  [[ -n $src ]] || { echo "Missing renderer asset $name in the Host release." >&2; exit 1; }
+  for src in "$STAGE/app/host/resources/web/assets/$name"-*.{png,webp}; do
+    if [[ -f $src && -s $src ]]; then break; fi
+  done
+  [[ -f $src && -s $src ]] || { echo "Missing or empty renderer asset $name in the Host release." >&2; exit 1; }
   ext="${src##*.}"
   cp "$src" "$STAGE/app/adapter/brand/$name.$ext"
 done
@@ -57,20 +66,20 @@ done
 # declares no license and is not vendored in git).
 SDK_VERSION=0.6.0
 SDK_CACHE="$ROOT/build/cache/trimjs-web-app-${SDK_VERSION}.js"
-if [[ -f "$ROOT/bridge/fnos-bridge.js" ]]; then
-  mkdir -p "$STAGE/app/adapter/bridge"
-  cp "$ROOT/bridge/fnos-bridge.js" "$STAGE/app/adapter/bridge/fnos-bridge.js"
-  if [[ ! -f "$SDK_CACHE" ]] && command -v npm >/dev/null 2>&1; then
-    mkdir -p "$ROOT/build/cache"
-    tmp_sdk=$(mktemp -d)
-    if ( cd "$tmp_sdk" && npm pack "@trimjs/web-app@$SDK_VERSION" --silent >/dev/null && tar -xzf trimjs-web-app-*.tgz ); then
-      cp "$tmp_sdk/package/dist/index.js" "$SDK_CACHE"
-    fi
-    rm -rf "$tmp_sdk"
+mkdir -p "$STAGE/app/adapter/bridge"
+cp "$ROOT/bridge/fnos-bridge.js" "$STAGE/app/adapter/bridge/fnos-bridge.js"
+if [[ ! -f "$SDK_CACHE" ]] && command -v npm >/dev/null 2>&1; then
+  mkdir -p "$ROOT/build/cache"
+  tmp_sdk=$(mktemp -d)
+  if ( cd "$tmp_sdk" && npm pack "@trimjs/web-app@$SDK_VERSION" --silent >/dev/null && tar -xzf trimjs-web-app-*.tgz ); then
+    cp "$tmp_sdk/package/dist/index.js" "$SDK_CACHE"
   fi
-  if [[ -f "$SDK_CACHE" ]]; then
-    cp "$SDK_CACHE" "$STAGE/app/adapter/bridge/sdk.js"
-  fi
+  rm -rf "$tmp_sdk"
+fi
+if [[ -s "$SDK_CACHE" ]]; then
+  cp "$SDK_CACHE" "$STAGE/app/adapter/bridge/sdk.js"
+else
+  echo "Warning: no @trimjs/web-app SDK. Native fnOS features will be unavailable." >&2
 fi
 
 ( cd "$OUT" && "$ROOT/scripts/fnpack" build --directory "$STAGE" )

@@ -21,8 +21,7 @@
   function extractPickedPath(result) {
     if (!result || result.code !== 0) return null;
     const list = Array.isArray(result.data) ? result.data : (typeof result.data === 'string' ? [result.data] : []);
-    const first = list.find(item => typeof item === 'string' && item.length > 0);
-    return first ?? null;
+    return list.find(isAbsPosixPath) ?? null;
   }
 
   function wrapElectronAPI(baseApi, getSdk, openUrl) {
@@ -35,7 +34,7 @@
           return baseApi.dialog?.showOpenDirectory?.(params) ?? { success: false, path: null };
         }
         try {
-          const picked = extractPickedPath(await sdk.pickSharedFile({ directory: true }));
+          const picked = extractPickedPath(await sdk.pickSharedFile({}));
           return picked ? { success: true, path: picked } : { success: false, path: null };
         } catch {
           return { success: false, path: null };
@@ -43,11 +42,13 @@
       },
       async showOpenFile(params) {
         const sdk = await getSdk();
-        if (!sdk || typeof sdk.pickSharedFile !== 'function') {
+        // pickSharedFile only grants whole directories. A file request must never
+        // ask the admin for that broader permission, even on older SDKs.
+        if (!sdk || typeof sdk.pickUserFile !== 'function') {
           return baseApi.dialog?.showOpenFile?.(params) ?? { success: false, path: null };
         }
         try {
-          const picked = extractPickedPath(await sdk.pickSharedFile({ directory: false }));
+          const picked = extractPickedPath(await sdk.pickUserFile({ directory: false }));
           return picked ? { success: true, path: picked } : { success: false, path: null };
         } catch {
           return { success: false, path: null };
@@ -61,8 +62,7 @@
         try {
           const picked = extractPickedPath(await sdk.pickSharedFile({}));
           if (!picked) return { success: false, path: null, kind: null };
-          const hasExt = /\/[^/]+\.[A-Za-z0-9]{1,12}$/.test(picked);
-          return { success: true, path: picked, kind: hasExt ? 'file' : 'directory' };
+          return { success: true, path: picked, kind: 'directory' };
         } catch {
           return { success: false, path: null, kind: null };
         }
@@ -79,11 +79,11 @@
     const topOverrides = {
       dialog: wrappedDialog,
       async openPath(filePathOrUrl) {
-        if (isHttpUrl(filePathOrUrl)) {
+        const sdk = await getSdk();
+        if (sdk && isHttpUrl(filePathOrUrl)) {
           openUrl?.(filePathOrUrl);
           return { success: true };
         }
-        const sdk = await getSdk();
         if (sdk && isAbsPosixPath(filePathOrUrl)) {
           if (typeof sdk.openFile === 'function') {
             try { await sdk.openFile(filePathOrUrl); return { success: true }; } catch {}

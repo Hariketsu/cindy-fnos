@@ -38,11 +38,15 @@ fi
 WEB_BASE=${CINDY_WEB_BASE:-/app/cindy/}
 if [[ $WEB_BASE == / ]]; then
   WEB_BASE=
-elif [[ ! $WEB_BASE =~ ^/([A-Za-z0-9._~-]+/)*$ ]]; then
+elif [[ ! $WEB_BASE =~ ^/([A-Za-z0-9._~-]+/)*$ || $WEB_BASE =~ /\.\.?/ ]]; then
   echo "CINDY_WEB_BASE must be / or an absolute path ending in /, e.g. /app/cindy/" >&2
   exit 1
 fi
-NODE_ARCH=$([[ $ARCH == amd64 ]] && echo x64 || echo arm64)
+case "$ARCH" in
+  amd64) NODE_ARCH=x64 ;;
+  arm64) NODE_ARCH=arm64 ;;
+  *) echo "Expected amd64 or arm64, got $ARCH" >&2; exit 1 ;;
+esac
 OUT=$ROOT/build/host
 mkdir -p "$OUT"
 

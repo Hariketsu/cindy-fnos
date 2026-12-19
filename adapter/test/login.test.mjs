@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { createAdapter } from '../lib/adapter.mjs';
+import { createLogin } from '../lib/login.mjs';
 import { request, startFakeHost, tempDir } from './helpers.mjs';
 
 const PREFIX = '/app/cindy';
@@ -34,6 +35,27 @@ async function until(read, done, timeoutMs = 3000) {
   }
 }
 
+test('a late close from a failed spawn cannot complete a new login attempt', { timeout: 3000 }, async t => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const exits = [];
+  const login = createLogin({
+    command: path.join(dir, 'main'),
+    onExit(code) {
+      exits.push(code);
+      if (exits.length === 1) {
+        // Retry immediately after ENOENT, before the first ChildProcess emits close.
+        fakeMain(dir, 'exit 0');
+        login.start('wechat');
+      }
+    },
+  });
+  login.start('wechat');
+  await until(() => exits.length, count => count >= 2);
+  assert.deepEqual(exits, [-1, 0]);
+  assert.equal(login.status().state, 'succeeded');
+});
+
 describe('web sign-in', () => {
   let host, dataDir, dir;
   const adapters = [];
@@ -59,6 +81,9 @@ describe('web sign-in', () => {
     const out = await request(sock, { path: `${PREFIX}/` });
     assert.equal(out.status, 302);
     assert.equal(out.headers.location, LOGIN);
+    const direct = await request(sock, { path: `${PREFIX}/index.html` });
+    assert.equal(direct.status, 302);
+    assert.equal(direct.headers.location, LOGIN);
     const page = await request(sock, { path: LOGIN });
     assert.equal(page.status, 200);
     assert.match(page.body, /使用微信登录/);

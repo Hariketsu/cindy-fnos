@@ -39,8 +39,9 @@ describe('fnos-bridge', () => {
     assert.equal(normalizePrefix(42), '');
   });
 
-  test('extracts picked path only on code 0 with non-empty string', () => {
+  test('accepts only absolute local paths from a successful picker', () => {
     assert.equal(extractPickedPath({ code: 0, data: ['/vol1/1000/work'] }), '/vol1/1000/work');
+    assert.equal(extractPickedPath({ code: 0, data: ['relative', '//server/share', '/vol1/a\nb'] }), null);
     assert.equal(extractPickedPath({ code: 0, data: [] }), null);
     assert.equal(extractPickedPath({ code: 1, data: ['/vol1/1000/work'] }), null);
     assert.equal(extractPickedPath(null), null);
@@ -54,7 +55,11 @@ describe('fnos-bridge', () => {
       async setTitle(title) { calls.push(['setTitle', title]); }
       async pickSharedFile(opts) {
         calls.push(['pickSharedFile', opts]);
-        return opts.directory ? { code: 0, data: ['/vol1/1000/project'] } : { code: 0, data: ['/vol1/1000/report.pdf'] };
+        return { code: 0, data: ['/vol1/1000/project.v2'] };
+      }
+      async pickUserFile(opts) {
+        calls.push(['pickUserFile', opts]);
+        return { code: 0, data: ['/vol1/1000/README'] };
       }
       async openFile(p) { calls.push(['openFile', p]); }
       async openFileManager(p) { calls.push(['openFileManager', p]); }
@@ -67,9 +72,9 @@ describe('fnos-bridge', () => {
     assert.deepEqual(state.config, { theme: 'dark', language: 'zh-CN' });
     assert.equal(win.electronAPI.ping(), 'pong');
 
-    assert.deepEqual(await win.electronAPI.dialog.showOpenDirectory(), { success: true, path: '/vol1/1000/project' });
-    assert.deepEqual(await win.electronAPI.dialog.showOpenFile(), { success: true, path: '/vol1/1000/report.pdf' });
-    assert.deepEqual(await win.electronAPI.dialog.showOpenResource(), { success: true, path: '/vol1/1000/report.pdf', kind: 'file' });
+    assert.deepEqual(await win.electronAPI.dialog.showOpenDirectory(), { success: true, path: '/vol1/1000/project.v2' });
+    assert.deepEqual(await win.electronAPI.dialog.showOpenFile(), { success: true, path: '/vol1/1000/README' });
+    assert.deepEqual(await win.electronAPI.dialog.showOpenResource(), { success: true, path: '/vol1/1000/project.v2', kind: 'directory' });
     assert.deepEqual(await win.electronAPI.openPath('https://example.com/docs'), { success: true });
     assert.deepEqual(opened, ['https://example.com/docs']);
     assert.deepEqual(await win.electronAPI.openPath('/vol1/1000/report.pdf'), { success: true });
@@ -79,8 +84,8 @@ describe('fnos-bridge', () => {
       ['ready'],
       ['getPlatformConfig'],
       ['setTitle', 'Cindy'],
-      ['pickSharedFile', { directory: true }],
-      ['pickSharedFile', { directory: false }],
+      ['pickSharedFile', {}],
+      ['pickUserFile', { directory: false }],
       ['pickSharedFile', {}],
       ['openFile', '/vol1/1000/report.pdf'],
       ['openFileManager', '/vol1/1000/project'],
@@ -98,6 +103,31 @@ describe('fnos-bridge', () => {
     assert.deepEqual(await win.electronAPI.openPath('/vol1/1000/a.txt'), { fallback: true });
     assert.deepEqual(await win.electronAPI.showItemInFolder({ filePath: '/vol1/1000' }), { fallback: true });
     assert.deepEqual(fallback, ['showOpenDirectory', ['openPath', '/vol1/1000/a.txt'], ['showItemInFolder', { filePath: '/vol1/1000' }]]);
+  });
+
+  test('a missing or cancelled file picker never asks for a shared directory grant', async () => {
+    for (const available of [false, true]) {
+      let shared = 0;
+      class TrimApp {
+        async getPlatformConfig() { return { theme: 'dark' }; }
+        async pickSharedFile() { shared++; return { code: 0, data: ['/vol1/work'] }; }
+      }
+      if (available) TrimApp.prototype.pickUserFile = async () => ({ code: 1, data: [] });
+      const { win, fallback } = makeWindow();
+      const { ready } = installFnosBridge(win, { loadSdk: async () => ({ TrimApp }) });
+      await ready;
+      assert.deepEqual(await win.electronAPI.dialog.showOpenFile(), { success: false, path: null });
+      assert.equal(shared, 0);
+      assert.deepEqual(fallback, available ? [] : ['showOpenFile']);
+    }
+  });
+
+  test('standalone URL handling stays with the shim', async () => {
+    const { win, opened, fallback } = makeWindow({ inIframe: false });
+    await installFnosBridge(win).ready;
+    assert.deepEqual(await win.electronAPI.openPath('https://example.org'), { fallback: true });
+    assert.deepEqual(fallback, [['openPath', 'https://example.org']]);
+    assert.deepEqual(opened, []);
   });
 
   test('falls back cleanly when getPlatformConfig fails', async () => {

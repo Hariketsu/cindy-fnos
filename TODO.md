@@ -11,6 +11,7 @@
 - [x] **P2 飞牛原生桥接 `bridge/fnos-bridge.js`**（2026-12-19）：通过 Proxy 包裹 `window.electronAPI` 接入 `@trimjs/web-app@0.6.0`（`dialog.showOpenDirectory/File/Resource`、`openPath`、`showItemInFolder`、`setTitle`），`fpk/manifest` 开启 `micro_app=true`、`fpk/config/resource` 声明文件开放 API scope；iframe 中实测 `window.__fnosBridge.active === true`，独立新标签页静默降级为 `false`。31 个测试（`node --test adapter/test/ bridge/test/`）全部通过
 - [x] Adapter（`adapter/`）：网关 Unix Socket → Host；管理员校验、前缀剥离、Origin 自检后丢弃、bearer 注入、白名单、iframe 头、503/403 页、从 `host-endpoint.json` 发现端口；支持 `bridge/` 注入与 `.png`/`.webp` 品牌图；`build-fpk.sh` 默认启用原版网页登录（`CINDY_FNOS_ADAPTER_LOGIN=0`，设 `1` 可回退 Adapter CLI 登录页）
 - [x] 构建脚本与生命周期适配 `v0.1.192`：`scripts/build-host.sh` 支持 `CINDY_HOST_REGION`（默认 `cn`，可选 `global`）并同步传给 Vite 与 `@cindy/host build --region`；`fpk/cmd/main` 优先读取 `release.json` 区域避免 `HOST_REGION_MISMATCH`；`scripts/dev-vm/kvm.sh` 与 `vm-ssh.sh` 支持运行时端口覆盖（`FNOS_VM_PORT`）
+- [x] **离线打包与网页入口回归测试**：`node --test adapter/test/ bridge/test/ tests/`，检查 Host 构建参数、fpk 暂存内容、原版登录默认值、首页全部脚本与链接的前缀及实际响应、桥接注入与请求头边界。模拟 Host 和 fnpack，未验证真实 SDK 授权。
 - [x] 产物瘦身：`scripts/prune-host.mjs`（`v0.1.192` 裁剪后仅剩 19,906 文件）
 
 进行中 / 下一步（按顺序）：
@@ -23,6 +24,7 @@
 
 Adapter 集成时要验证 / 加固：
 
+- [ ] 在飞牛 iframe 中实际选择单个文件，确认 `pickUserFile({ directory: false })` 授权后包用户能读取文件，取消操作不会申请目录权限；检查带扩展名的目录被 `showOpenResource` 识别为目录。
 - [ ] 真实网关在 GET 和 SSE 请求上是否带 Origin
 - [x] ~~Host 意外退出后端口被他人占用时发送 `X-Cindy-Host-Instance`~~（2026-12-19 核实 `v0.1.192` `server.mjs:221`：发送 `x-cindy-host-instance` 配合 loopback 无 Origin 和 Bearer 会使请求被视作 `isTrustedNativeClient`，不得为普通 Web 请求附加该头，继续由 `CLIENT_DROP` 丢弃）
 - [ ] 同一 NAS 其他端口的页面被视为同源（Origin 只比较主机名）

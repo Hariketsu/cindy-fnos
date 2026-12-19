@@ -109,9 +109,40 @@ function readAll(stream, limit) {
 }
 
 export function injectIndex(html, prefix, extraScripts = EXTRA_SCRIPTS) {
-  const base = `<script>window.__CINDY_BASE__=${JSON.stringify(prefix).replace(/</g, '\\u003c')};</script>`;
-  const extra = extraScripts.map(src => `<script src="${prefix}${src}"></script>`).join('');
-  return html.replace('<script src="/shim.js"></script>', `${base}<script src="${prefix}/shim.js"></script>${extra}`);
+  // Match whole scripts so examples in comments or inline boot data cannot consume
+  // the injection. The Host may already have prefixed the shim and set the base.
+  const scripts = /<!--[\s\S]*?-->|<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
+  const attributes = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+  let hasBase = false;
+  for (const match of html.matchAll(scripts)) {
+    const [tag, attrs, body] = match;
+    if (attrs === undefined) continue; // comment
+    const props = new Map();
+    for (const attr of attrs.matchAll(attributes)) {
+      const name = attr[1].toLowerCase();
+      if (!props.has(name)) props.set(name, { value: attr[2] ?? attr[3] ?? attr[4], raw: attr[0], index: attr.index });
+    }
+    const src = props.get('src');
+    if (!src?.value) {
+      const assignment = /^\s*window\.__CINDY_BASE__\s*=\s*(['"])(.*?)\1\s*;?\s*$/.exec(body);
+      if (assignment) hasBase = assignment[2] === prefix;
+      continue;
+    }
+    const pathname = src.value.split(/[?#]/, 1)[0];
+    if (pathname !== '/shim.js' && pathname !== `${prefix}/shim.js`) continue;
+
+    const nonce = props.get('nonce')?.raw ?? '';
+    const defer = props.has('defer') || props.get('type')?.value === 'module' ? ' defer' : '';
+    const base = hasBase ? '' : `<script${nonce}>window.__CINDY_BASE__=${JSON.stringify(prefix).replace(/</g, '\\u003c')};</script>`;
+    const extra = extraScripts.map(url => `<script${nonce}${defer} src="${prefix}${url}"></script>`).join('');
+    const offset = '<script'.length + src.index;
+    const shim = pathname === '/shim.js'
+      ? tag.slice(0, offset) + src.raw.replace('/shim.js', () => `${prefix}/shim.js`) + tag.slice(offset + src.raw.length)
+      : tag;
+    const tail = html.slice(match.index + tag.length);
+    return html.slice(0, match.index) + base + shim + (tail.startsWith(extra) ? '' : extra) + tail;
+  }
+  return html;
 }
 
 export function createAdapter(config) {
@@ -200,12 +231,15 @@ export function createAdapter(config) {
   }
 
   /** One attempt; resolves with the upstream response or rejects with the connect error. */
-  function attempt(req, res, endpoint, token, target) {
+  function attempt(req, res, endpoint, token, target, route) {
     return new Promise((resolve, reject) => {
       const state = { bodyStarted: false };
+      const headers = forwardHeaders(req);
+      // Only navigations need rewriting. Leave bundle and stream encodings alone.
+      if (route.kind === 'index') headers['accept-encoding'] = 'identity';
       const upReq = http.request({
         host: endpoint.hostname, port: endpoint.port, method: req.method, path: target, agent: false,
-        headers: { ...forwardHeaders(req), host: endpoint.host, authorization: `Bearer ${token}` },
+        headers: { ...headers, host: endpoint.host, authorization: `Bearer ${token}` },
       });
       const onClientGone = () => { if (!res.writableFinished) upReq.destroy(); };
       res.on('close', onClientGone);
@@ -230,7 +264,7 @@ export function createAdapter(config) {
       if (!endpoint || !token) { sendUnavailable(req, res); return; }
       let result;
       try {
-        result = await attempt(req, res, endpoint, token, target);
+        result = await attempt(req, res, endpoint, token, target, route);
       } catch (error) {
         if (res.destroyed) return;
         if (error.code === 'ECONNREFUSED') {
@@ -274,7 +308,7 @@ export function createAdapter(config) {
   async function finishBuffered(req, res, route, upReq, upRes, endpoint) {
     const isHtml = /^text\/html\b/i.test(String(upRes.headers['content-type'] ?? ''));
     const inject = route.kind === 'index' && req.method === 'GET' && upRes.statusCode === 200
-      && isHtml && !upRes.headers['content-encoding'];
+      && isHtml && (!upRes.headers['content-encoding'] || upRes.headers['content-encoding'] === 'identity');
     if (!inject && upRes.statusCode !== 503) {
       res.writeHead(upRes.statusCode, upRes.statusMessage, responseHeaders(upRes, endpoint));
       upRes.pipe(res);
@@ -309,8 +343,10 @@ export function createAdapter(config) {
       try { url = new URL(req.url, 'http://adapter.invalid'); } catch {}
     }
     if (!url) { sendJson(res, 400, { error: 'bad_request' }); return; }
-    const pathname = stripPrefix(url.pathname, prefix);
+    let pathname = stripPrefix(url.pathname, prefix);
     logPath = pathname;
+    // Only the Host's / handler injects boot state and the shim into the renderer.
+    if (pathname === '/index.html') pathname = '/';
 
     if (!req.headers['x-trim-userid'] || req.headers['x-trim-isadmin'] !== 'true') {
       sendHtml(res, 403, FORBIDDEN_PAGE);

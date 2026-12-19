@@ -3,10 +3,25 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { createAdapter } from '../lib/adapter.mjs';
+import { createAdapter, injectIndex } from '../lib/adapter.mjs';
 import { request, startFakeHost, tempDir, GATEWAY_HEADERS } from './helpers.mjs';
 
 const PREFIX = '/app/cindy';
+
+test('injection preserves a Host base and nonce, follows a deferred shim and is idempotent', () => {
+  const base = `<script nonce="abc">window.__CINDY_BASE__ = '${PREFIX}';</script>`;
+  const other = `<script data-example=' src="/shim.js"' src="${PREFIX}/assets/app.js"></script>`;
+  const shim = '<script defer nonce="abc" src="/shim.js"></script>';
+  const inject = html => injectIndex(html, PREFIX, ['/_fnos/fnos-bridge.js']);
+  const html = inject(base + other + shim);
+  assert.ok(html.startsWith(base + other + shim.replace('/shim.js', `${PREFIX}/shim.js`)), html);
+  const extra = html.slice(html.lastIndexOf('<script'));
+  assert.match(extra, /\bdefer\b/);
+  assert.match(extra, /nonce="abc"/);
+  assert.ok(extra.includes(`src="${PREFIX}/_fnos/fnos-bridge.js"`));
+  assert.equal(inject(html), html);
+  assert.match(inject(shim), /<script nonce="abc">window\.__CINDY_BASE__=/);
+});
 
 async function startAdapter(options) {
   const dir = tempDir();
