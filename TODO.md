@@ -7,7 +7,7 @@
 ### 1. 开发 VM（`fnOS-dev`）实测补齐
 - [ ] **已登录全链路交互实测**：自带 Key 创建自定义供应商（如 DeepSeek）与模型拉取、退出登录后原页重新登录、重启 VM 后自动恢复。
 - [ ] **飞牛原生文件与交接实测**：在飞牛 iframe 中实际选择目录（`pickSharedFile`）与单个文件（`pickUserFile({ directory: false })`），确认包用户读取权限与带扩展名目录识别；在飞牛文件管理器右键文件点击「打开方式 → 交给 Cindy」验证交接页和路径语义化（`trim.file.convertPath`）。
-- [ ] **卸载向导实测**：在应用中心图形界面测试 `wizard/uninstall` 保留 / 删除数据与凭据两种路径。
+- [ ] **卸载向导实测（删除分支）**：保留数据路径已在 `0.3.0 -> 0.3.1 -> 0.3.2` 重装中走通（登录态与历史无损恢复）；仍需在图形界面验证 `wizard_remove_data=delete` 路径。
 - [ ] **ext4（64 KB 簇）存储空间体积实测**：确认裁剪后（约 19,927 文件）在 ext4 存储空间上的真实占用。
 
 ### 2. 安全与边界待确认
@@ -16,8 +16,6 @@
 
 ### 3. 上游遗留体验项（不魔改 Renderer，留待上游或独立评估）
 - [ ] 左下角账号菜单因上游 `apps/web/shim.js` 写死 `mutationAllowed: false` 而显示「当前开发窗口与另一个 Cindy 实例共用账号数据…」，待上游区分 Web 单账号态与桌面开发版提示。
-- [ ] 只打包 Pi 时，账号默认模型若不属于已打包 Agent，新输入框提示「模型信息暂不可用」并请求未打包 Agent 的 `/api/capabilities`（404）。
-- [ ] 设置子页 `maker.listPiPackages`、`remoteSsh.listLocalKeys` 在 `apps/web/shim.js` 兜底返回空数组而非 `{ packages: [] }` / `{ keys: [] }`，按需补齐。
 - [ ] `scripts/dev-vm/create-vm.sh` 从零建机尚未复验；VM 重启后 SSH 公钥登录失效（低优先级，日常用 `fnos-cli`）。
 
 ### 4. P3 · 真机验收与公开发布（最后执行）
@@ -34,6 +32,8 @@
 | 网页端自定义模型供应商 | `0007` | [#10644](https://github.com/makecindy/cindy/issues/10644) | [#11050](https://github.com/makecindy/cindy/pull/11050) | 确认门 [#21653](https://github.com/makecindy/cindy/issues/21653) `OPEN`（被动等待；本地已按 `v0.1.192` 重构） |
 | Web shim 启动遮罩与设备状态兼容 | `0008` | 待提 | — | 修复 `v0.1.192` 启动黑幕死锁与 `deviceLink.getPeerLinks`/`getWolStatus` 崩溃 |
 | Linux 仅穿越祖先目录 `O_PATH` 回退 | `0009` | 待提 | — | 修复 `openMaintenanceDirectory` 在飞牛 `/vol1`（`0000 root:root`）报 `EACCES` |
+| Host Web IPC 桥接与 SSE 归属过滤 | `0010` | 待提 | — | 通过显式白名单 `POST /api/web-ipc` 暴露 168 个非原生 Host 绑定、过滤 Web SSE 并修 `/api/sessions/update` `deleteTarget` |
+| Web shim 全设置页契约对齐与崩溃修复 | `0011` | 待提 | — | 接入 168 个 Web IPC 操作，修复计费/语音/存储/Pi扩展/SSH密钥崩溃、旧插件横幅、Pi-only 404 及桌面降级形状 |
 
 ## 暂缓的决定
 
