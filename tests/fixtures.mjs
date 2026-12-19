@@ -62,7 +62,7 @@ export function buildPackage(t, { arch = 'amd64', login, html = renderer, image 
   write(`${web}/assets/index-ABC.css`, 'body { margin: 0 }');
   for (const name of artwork) write(`${web}/assets/${name}-hash.${image}`, `${name} ${image}`);
   if (omit) fs.unlinkSync(file(omit));
-  if (empty) fs.truncateSync(file(empty));
+  if (empty) fs.writeFileSync(file(empty), '');
   fs.mkdirSync(file('build/host'));
   execFileSync('tar', ['-czf', file(`build/host/cindy-host-linux-${arch}.tar.gz`), '-C', file('.'), 'cindy-host']);
   const result = run('build-fpk', arch, { CINDY_FNOS_VERSION: '0.2.1', CINDY_FNOS_ADAPTER_LOGIN: login });

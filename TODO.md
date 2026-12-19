@@ -14,6 +14,7 @@
 - [x] **离线打包与网页入口回归测试**：`node --test adapter/test/ bridge/test/ tests/`，检查 Host 构建参数、fpk 暂存内容、原版登录默认值、首页全部脚本与链接的前缀及实际响应、桥接注入与请求头边界。模拟 Host 和 fnpack，未验证真实 SDK 授权。
 - [x] Host 构建使用 `upstream.lock` 的版本号，校验 `CINDY_HOST_VERSION` 后传给上游打包命令。已离线验证构建参数，实际 `release.json` 和界面页脚待下次构建验收。
 - [x] 安装向导按 Host `release.json` 显示唯一版本，保留 `wizard_region`。两种区域均已离线验证，应用中心的向导显示待实测。
+- [x] `cmd/main start` 检查凭据密钥、Host 端点和 `app.sock`，失败时通过 `TRIM_TEMP_LOGFILE` 提示原因及处理办法。已用真实 Adapter 和模拟 Host 离线验证，应用中心提示及慢盘启动时间待实测。
 - [x] 产物瘦身：`scripts/prune-host.mjs`（`v0.1.192` 裁剪后仅剩 19,906 文件）
 
 进行中 / 下一步（按顺序）：
@@ -46,7 +47,7 @@ Adapter 集成时要验证 / 加固：
 
 ## 下一阶段
 
-- P2 飞牛原生整合：fnos-bridge（目录选择器、主题/语言、打开产物、标题、路径语义化）、右键交给 Cindy、卸载向导、可读错误、严格 CSP
+- P2 飞牛原生整合：fnos-bridge（目录选择器、主题/语言、打开产物、标题、路径语义化）、右键交给 Cindy、卸载向导、严格 CSP
 - P3 x86 真机验收（用户的 NAS）、CI 发布（x86 + ARM）
 
 ## 上游事项

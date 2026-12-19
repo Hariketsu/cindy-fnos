@@ -91,6 +91,7 @@ sequenceDiagram
 
 - **白名单**（`adapter/lib/routes.mjs`）：只转发首页、`/shim.js`、`/assets/`、`/events`、`/chat`、`/api/`、`/health` 和 Renderer 的静态文件。`/control`、`/connect`、`/web` 等配对与控制接口一律不转发。
 - **端口发现**：Host 每次启动的端口可能不同，Adapter 从 Host 写出的 `host-endpoint.json` 读取，Host 重启后重新读取。
+- **启动检查**：`cmd/main start` 预留 20 秒等待服务就绪。`adapter/check-startup.mjs` 验证 `app.sock` 可连接，并复用 Adapter 的端点校验，确认令牌可读、Host 回环端口可连接。探针不发送令牌。命令行登录暂停 Host 时只检查 Adapter。失败时仅停止此次启动的进程，将中文原因和处理建议写入 `TRIM_TEMP_LOGFILE`，返回 1。
 - **首页**：`/` 和 `/index.html` 都请求 Host 的 `/`，由 Host 添加启动数据和 shim。Adapter 请求未压缩的 HTML，在 shim 之前设置 `window.__CINDY_BASE__`，并在其后插入已打包的 `fnos-bridge.js`。
 - **Host 未就绪或请求被拒**：Adapter 返回自己的 503 / 403 页面，而不是白屏。
 
@@ -150,7 +151,7 @@ Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里�
 
 | 阶段 | 现在 | P2 |
 |---|---|---|
-| 安装 | 在应用中心确认安装包对应的 Cindy 版本。首次启动时生成凭据密钥 `$TRIM_PKGETC/credential.key`，升级时保留 | 向导说明 Agent 能在授权目录内读写文件、执行命令；创建 `cindy/workspace` 共享目录 |
+| 安装 | 在应用中心确认安装包对应的 Cindy 版本。首次启动时生成凭据密钥 `$TRIM_PKGETC/credential.key`，升级时保留。已有 `host-api-token` 却缺少密钥时，停止启动并提示恢复原密钥 | 向导说明 Agent 能在授权目录内读写文件、执行命令；创建 `cindy/workspace` 共享目录 |
 | 首次打开 | 转到 Adapter 登录页，登录后进入原版 Cindy（见第 4 节） | — |
 | 日常使用 | 窗口里就是原版 Cindy | 默认工作区 `cindy/workspace`；选择目录时弹出飞牛原生选择器；Agent 的产物可以在飞牛文件管理器中打开 |
 | 右键文件 | — | 「打开方式 → 交给 Cindy」进入交接页，选择新建任务或加入当前任务、选择工作目录；需要授权时调用 `authorizeUserFile`；入口可在应用设置里关闭，交接页提供「记住选择」 |

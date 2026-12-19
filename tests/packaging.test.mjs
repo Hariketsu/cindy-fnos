@@ -144,6 +144,10 @@ for (const [omit, diagnostic] of [
   test(`FPK rejects missing ${omit}`, t => rejectsPackage(t, { omit }, diagnostic));
 }
 
+test('FPK rejects an empty startup probe', t => {
+  rejectsPackage(t, { empty: 'adapter/check-startup.mjs' }, /check-startup\.mjs/);
+});
+
 test('FPK rejects an empty login image', t => {
   rejectsPackage(t, { empty: 'cindy-host/resources/web/assets/hero@2x-hash.png' }, /hero@2x/);
 });

@@ -30,6 +30,7 @@ STAGE=$OUT/cindy
 
 [[ -f $TARBALL ]] || { echo "Missing $TARBALL; run scripts/build-host.sh $ARCH first." >&2; exit 1; }
 [[ -f $ROOT/adapter/server.mjs ]] || { echo "Missing adapter/server.mjs." >&2; exit 1; }
+[[ -s $ROOT/adapter/check-startup.mjs ]] || { echo "Missing or empty adapter/check-startup.mjs." >&2; exit 1; }
 [[ -s $ROOT/bridge/fnos-bridge.js ]] || { echo "Missing or empty bridge/fnos-bridge.js." >&2; exit 1; }
 
 rm -rf "$STAGE" && mkdir -p "$OUT"
