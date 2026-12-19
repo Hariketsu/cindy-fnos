@@ -1,0 +1,75 @@
+name: CI
+
+'on':
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-and-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.3'
+      # Node 22 treats directory arguments to node --test as module paths.
+      - name: Run offline tests
+        run: node --test 'adapter/test/**/*.test.mjs' 'bridge/test/**/*.test.mjs' 'tests/**/*.test.mjs'
+      - name: Check scripts
+        run: |
+          for script in scripts/*.sh scripts/lib/*.sh scripts/dev-vm/*.sh scripts/fnpack fpk/cmd/* tests/*.sh tools/fnos-probe/*.sh; do
+            bash -n "$script"
+          done
+          python3 -m py_compile scripts/lib/check-renderer.py
+      - name: Check patch headers
+        run: |
+          for patch in patches/*.patch; do
+            if ! awk '
+              /^diff --git / { exit }
+              /^# Upstream issue:[[:space:]]*[^[:space:]]/ { issue = 1 }
+              /^# Removal:[[:space:]]*[^[:space:]]/ { removal = 1 }
+              END { exit !(issue && removal) }
+            ' "$patch"; then
+              echo "::error file=$patch::Expected non-empty Upstream issue and Removal notes in the patch header"
+              exit 1
+            fi
+          done
+
+  verify-upstream-patches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Apply patches to the locked Cindy commit
+        env:
+          GIT_LFS_SKIP_SMUDGE: '1'
+        run: |
+          repository=$(sed -n 's/^repository=//p' upstream.lock)
+          commit=$(sed -n 's/^commit=//p' upstream.lock)
+          if [[ $repository != https://github.com/makecindy/cindy.git || ! $commit =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error file=upstream.lock::Expected makecindy/cindy and a full commit SHA'
+            exit 1
+          fi
+          upstream="$RUNNER_TEMP/cindy"
+          git init -q "$upstream"
+          git -C "$upstream" fetch --depth=1 --no-tags "$repository" "$commit"
+          git -C "$upstream" checkout --detach "$commit"
+          for patch in "$PWD"/patches/*.patch; do
+            echo "Checking ${patch##*/}"
+            git -C "$upstream" apply --index --check "$patch"
+            git -C "$upstream" apply --index "$patch"
+          done
