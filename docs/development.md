@@ -142,7 +142,9 @@ scripts/fork-ci.sh <分支或 commit> [名字]   # 推到 fork 的 ci/<名字>�
 
 ### 打包 fpk 并装进 VM
 
-飞牛经网关把应用放在 `/app/cindy/` 下，打包用的 Host 必须带上这个前缀构建：
+打包机需要 Bash、tar、rsync 和 Python 3（用标准库解析 `index.html`）。在准备打包的检出中运行 `node --test adapter/test/ bridge/test/ tests/`，可离线验证脚本默认值、打包内容和经 Adapter 加载的首页资源。测试用临时目录模拟 Host 发行包和 fnpack 的输出，不下载工具、不启动构建机。
+
+飞牛经网关把应用放在 `/app/cindy/` 下，`build-host.sh` 默认使用此前缀。显式设置 `CINDY_WEB_BASE=/` 仅用于独立部署，`build-fpk.sh` 会拒绝根路径构建。
 
 ```bash
 CINDY_WEB_BASE=/app/cindy/ scripts/build-host.sh arm64      # 已有构建机时加 CINDY_BUILD_MACHINE=<名字>
@@ -154,7 +156,8 @@ F app install-fpk build/fpk/cindy-<版本>-arm64.fpk --volume-id 2 \
 ```
 
 - `--custom-parameters` 代替安装向导里的版本选择（`cn` 或 `global`）。
-- `CINDY_FNOS_ADAPTER_LOGIN=0 scripts/build-fpk.sh …` 打一个不带 Adapter 登录页的测试包：未登录的用户会直接看到 Cindy 原版登录页，用于验证 Host 的网页登录（`patches/0005`）。
+- 默认使用 Cindy 原版网页登录（`patches/0005`），`CINDY_FNOS_ADAPTER_LOGIN=1` 才启用 Adapter 的命令行登录包装页。
+- 打包时检查首页引用的脚本和链接、`shim.js`、品牌图和 `fnos-bridge.js`。`@trimjs/web-app` 缓存缺失时尝试通过 npm 获取，离线时若 SDK 不可用，打包会告警，原生能力会降级。
 - 升级已安装的应用只能在应用中心「手动安装 → 从电脑上传」，由人在界面上操作（`install-fpk` 不能覆盖安装，见平台笔记）。
 - 已安装时 `install-fpk` 会报 10236「应用已存在」，要先 `F app uninstall cindy --yes`。卸载后数据目录仍会保留，干净重装还要用 sudo 删除 `@appdata`、`@appconf`、`@apphome`、`@appshare`、`@appmeta` 下的 `cindy`（见平台笔记），然后执行 `sudo fstrim -av`。
 

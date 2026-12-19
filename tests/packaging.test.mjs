@@ -1,0 +1,122 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { test } from 'node:test';
+import { artwork, buildPackage, renderer, sandbox } from './fixtures.mjs';
+
+const read = file => fs.readFileSync(file, 'utf8');
+
+for (const [arch, platform, login, image] of [
+  ['amd64', 'x86', undefined, 'webp'],
+  ['arm64', 'arm', '0', 'png'],
+  ['amd64', 'x86', '1', 'png'],
+]) {
+  test(`FPK ${arch}, ${image}, CINDY_FNOS_ADAPTER_LOGIN=${login ?? 'unset'}`, t => {
+    const file = buildPackage(t, { arch, login, image }).unpack();
+    const main = read(file('cmd/main'));
+    assert.match(main, /adapter\/server\.mjs/);
+    if (login === '1') assert.match(main, /CINDY_FNOS_MAIN="\$\{SELF\}"/);
+    else assert.doesNotMatch(main, /CINDY_FNOS_MAIN/);
+    const manifest = read(file('manifest'));
+    assert.match(manifest, /^version=0\.2\.1$/m);
+    assert.match(manifest, new RegExp(`^platform=${platform}$`, 'm'));
+    assert.doesNotMatch(manifest, /@VERSION@|@PLATFORM@/);
+    assert.match(manifest, /^micro_app=true$/m);
+    const scopes = JSON.parse(read(file('config/resource')))['api-scope'];
+    for (const scope of ['trim.file.path', 'trim.file.sharedAccess', 'trim.file.userAccess']) assert.ok(scopes.includes(scope), scope);
+    assert.equal(read(file('app/adapter/bridge/fnos-bridge.js')), read(new URL('../bridge/fnos-bridge.js', import.meta.url)));
+    assert.equal(read(file('app/adapter/bridge/sdk.js')), 'export class TrimApp {}');
+    assert.ok(!fs.existsSync(file('app/adapter/test')));
+    for (const name of artwork) assert.equal(read(file(`app/adapter/brand/${name}.${image}`)), `${name} ${image}`);
+  });
+}
+
+function rejectsPackage(t, options, diagnostic) {
+  const result = buildPackage(t, options);
+  assert.notEqual(result.status, 0, 'invalid build succeeded');
+  assert.match(result.stderr, diagnostic);
+  assert.ok(!fs.existsSync(result.output));
+}
+
+const entry = '<script src="/app/cindy/assets/index-ABC.js"></script>';
+for (const [reason, html] of [
+  ['an entirely root-based build', renderer.replaceAll('/app/cindy/assets/', '/assets/')],
+  ['root entry alongside a valid script', entry + renderer.replace('/app/cindy/assets/index-ABC.js', '/assets/index-ABC.js')],
+  ['root modulepreload', renderer.replace('/app/cindy/assets/vendor', '/assets/vendor')],
+  ['root stylesheet', renderer.replace('/app/cindy/assets/index-ABC.css', '/assets/index-ABC.css')],
+  ['a commented-out entry', `<!-- ${entry} -->`],
+  ['markup in a script string', `<script>const placeholder = '${entry.replace('</script>', '')}'</script>`],
+  ['a data-src attribute', entry.replace(' src=', ' data-src=')],
+  ['an escaping asset', renderer.replace('vendor-DEF', '../../../assets/vendor-DEF')],
+  ['an encoded dot segment', renderer.replace('vendor-DEF', '%2e%2e/vendor-DEF')],
+  ['a non-executable entry', entry.replace('<script ', '<script type="application/json" ')],
+  ['a template-only entry', `<template>${entry}</template>`],
+]) {
+  test(`FPK rejects ${reason}`, t => rejectsPackage(t, { html }, /CINDY_WEB_BASE/));
+}
+
+test('FPK accepts real HTML attributes and ignores stale examples in comments', t => {
+  const html = `<!-- <script src="/assets/old.js"></script> -->` + renderer
+    .replace('src="/app/cindy/assets/index-ABC.js"', "\n SRC = '/app/cindy/assets/index-ABC.js?v=2'");
+  buildPackage(t, { html }).unpack();
+});
+
+for (const [omit, diagnostic] of [
+  ['cindy-host/resources/web/assets/slogan-dark@2x-hash.png', /slogan-dark@2x/],
+  ['cindy-host/resources/web/assets/vendor-DEF.js', /vendor-DEF\.js/],
+  ['cindy-host/resources/web/shim.js', /shim\.js/],
+  ['bridge/fnos-bridge.js', /fnos-bridge\.js/],
+]) {
+  test(`FPK rejects missing ${omit}`, t => rejectsPackage(t, { omit }, diagnostic));
+}
+
+test('FPK rejects an empty login image', t => {
+  rejectsPackage(t, { empty: 'cindy-host/resources/web/assets/hero@2x-hash.png' }, /hero@2x/);
+});
+
+test('offline FPK without an SDK warns and retains the bridge fallback', t => {
+  const result = buildPackage(t, { omit: 'build/cache/trimjs-web-app-0.6.0.js' });
+  const file = result.unpack();
+  assert.match(result.stderr, /SDK/);
+  assert.ok(fs.existsSync(file('app/adapter/bridge/fnos-bridge.js')));
+  assert.ok(!fs.existsSync(file('app/adapter/bridge/sdk.js')));
+});
+
+test('Host rejects unknown architecture before starting the machine', t => {
+  const { run, file } = sandbox(t);
+  const result = run('build-host', 'x86_64');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /amd64/);
+  assert.ok(!fs.existsSync(file('machine-command')));
+});
+
+test('FPK rejects unknown architecture instead of producing an ARM manifest', t => {
+  rejectsPackage(t, { arch: 'x86_64' }, /amd64/);
+});
+
+test('FPK refuses a typo that would enable the CLI login page', t => {
+  rejectsPackage(t, { login: 'false' }, /CINDY_FNOS_ADAPTER_LOGIN/);
+});
+
+for (const [base, expected] of [[undefined, '/app/cindy/'], ['/', null], ['/custom/v1.2/', '/custom/v1.2/']]) {
+  test(`Host Vite command with CINDY_WEB_BASE=${base ?? 'unset'}`, t => {
+    const { run, file } = sandbox(t);
+    const result = run('build-host', 'amd64', { CINDY_WEB_BASE: base, CINDY_HOST_REGION: 'global' });
+    assert.equal(result.status, 0, result.stderr);
+    const command = read(file('machine-command'));
+    const vite = command.split('\n').find(line => line.includes('vite build'));
+    assert.match(vite, /VITE_CINDY_AUTH_REGION=global\b/);
+    assert.match(command, /@cindy\/host build .*--region global\b/);
+    if (expected) assert.ok(vite.split(/\s+/).includes(`--base=${expected}`), vite);
+    else assert.doesNotMatch(vite, /--base\b/);
+  });
+}
+
+for (const base of ['app/cindy/', '/app/cindy', '//other/', '/app/../cindy/', '/app/./cindy/', '/bad path/']) {
+  test(`Host rejects malformed base ${base} before starting the machine`, t => {
+    const { run, file } = sandbox(t);
+    const result = run('build-host', 'arm64', { CINDY_WEB_BASE: base });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /CINDY_WEB_BASE/);
+    assert.ok(!fs.existsSync(file('machine-command')));
+  });
+}
