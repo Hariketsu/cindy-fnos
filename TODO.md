@@ -9,6 +9,7 @@
 
 ### 2. 上游遗留体验项（不魔改 Renderer，留待上游或独立评估）
 - [ ] 左下角账号菜单因上游 `apps/web/shim.js` 写死 `mutationAllowed: false` 而显示「当前开发窗口与另一个 Cindy 实例共用账号数据…」，待上游区分 Web 单账号态与桌面开发版提示。
+- [ ] 实时新建会话时 `localDb.sessionsPush.onCreated` 在 `parsed.session` 为空时会输出一条非阻塞控制台错误（`Cannot destructure property 'sessionId' of 'undefined'`），后续可在 `patches/0011` 中把 `{ sessionId: parsed.sessionId, ...(parsed.session ?? {}) }` 兜底补齐。
 - [ ] `scripts/dev-vm/create-vm.sh` 从零建机尚未复验；VM 重启后 SSH 公钥登录失效（低优先级，日常用 `fnos-cli`）。
 
 ### 3. P3 · 推送验证 CI 与真机发布（最后执行，需维护者同意）
@@ -27,6 +28,7 @@
 | Linux 仅穿越祖先目录 `O_PATH` 回退 | `0009` | 待提 | — | 修复 `openMaintenanceDirectory` 在飞牛 `/vol1`（`0000 root:root`）报 `EACCES` |
 | Host Web IPC 桥接与 SSE 归属过滤 | `0010` | 待提 | — | 通过显式白名单 `POST /api/web-ipc` 暴露 168 个非原生 Host 绑定、过滤 Web SSE 并修 `/api/sessions/update` `deleteTarget` |
 | Web shim 全设置页契约对齐与崩溃修复 | `0011` | 待提 | — | 接入 168 个 Web IPC 操作，修复计费/语音/存储/Pi扩展/SSH密钥崩溃、旧插件横幅、Pi-only 404 及桌面降级形状 |
+| Host 内置浏览器接入随包 Chromium 与无头 Linux 回退 | `0012` | 待提 | — | 将打包的 `resources/chromium/chrome` 传入 `createHostPlatformTools` `managedLaunch`，并在 Linux 无 `DISPLAY`/`WAYLAND_DISPLAY` 时启用无头模式 |
 
 ## 暂缓的决定
 

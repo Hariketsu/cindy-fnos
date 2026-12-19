@@ -154,6 +154,10 @@ Socket 权限采用 POSIX ACL（2026-12-19 实测：`user::rwx`, `group:TrimApiU
   - btrfs 实占：**1.1 GiB**（`1,073,471,044 bytes`）。
   - 64 KB 簇 ext4 逐文件精确核算：**2.34 GiB**（`2,394.44 MiB` / `2,510,749,696 bytes`），相比未裁剪前的 ~24 GB 缩减约 10 倍。
 - **应用图标规范**：飞牛官方图标规范要求主体为带透明圆角的圆角矩形而非直角满铺方块；Dock 与窗口标题栏不会对直角图标自动裁切。使用上游 `apps/desktop/resources/icon.png`（带透明圆角的 squircle）生成 64×64 与 256×256 RGBA PNG 即可与飞牛系统图标对齐。
+- **随包 Chromium 与内置浏览器工具（2026-12-20 实测）**：
+  - 飞牛 Debian 12 底层共享库齐全：`ldd /vol1/@appcenter/cindy/host/resources/chromium/chrome` 为 0 缺失库，`user.max_user_namespaces=31368`，包用户 `cindy` 可在**默认开启沙箱**的情况下直接拉起 `--headless=new` 与 `playwright-core`。
+  - 上游 `apps/host/src/main.ts` 原先只把 `chromiumExecutable` 传给了插件沙箱，未传给 `createHostPlatformTools`；且 `buildManagedConfig` 显式写入 `headless: false` 会覆盖 `linux-display-fallback`。本地补丁 `patches/0012-host-bundled-browser-launch.patch` 补齐 `resolveHostManagedBrowserLaunch` 后，Cindy 内置浏览器工具（`cindy_browser`）在 `fnOS-dev` 上可直接拉起随包 Chromium（`--headless=new`、`127.0.0.1:18800`）访问外网页面并读取 DOM。
+  - `scripts/prune-host.mjs` 无损裁掉 `resources/chromium/WidevineCdm`（3 文件 / 21 MiB）与非 `en-US`/`zh-CN`/`zh-TW` 语言包（217 文件 / 47 MiB）后，`.fpk` 从 412 MiB 降至 **383 MiB**，不影响 Chromium 运行与 `SHA256SUMS.json` 校验。
 
 ## 尚未验证
 
