@@ -5,11 +5,11 @@
 # Usage: scripts/build-host.sh [arm64|amd64]    (default: arm64)
 # Output: build/host/cindy-host-linux-<arch>.tar.gz
 #
-# CINDY_WEB_BASE       URL path the browser loads the app from, e.g. /app/cindy/
-#                      (fnOS gateway). Builds the renderer with Vite --base so its
+# CINDY_WEB_BASE       URL path the browser loads the app from (default: /app/cindy/
+#                      for fnOS gateway). Builds the renderer with Vite --base so its
 #                      assets resolve under that path; the proxy in front must also
 #                      set window.__CINDY_BASE__ for the shim (patches/0004).
-#                      Default: unset, renderer served at / as upstream.
+#                      Set to / to build for root serving as upstream.
 # CINDY_HOST_REGION    Cindy edition to package: cn | global (default: cn).
 #                      Passed to both Vite (VITE_CINDY_AUTH_REGION) and
 #                      @cindy/host build (--region) as required by v0.1.192+.
@@ -35,9 +35,11 @@ if [[ $REGION != cn && $REGION != global ]]; then
   echo "CINDY_HOST_REGION must be cn or global (got $REGION)" >&2
   exit 1
 fi
-WEB_BASE=${CINDY_WEB_BASE:-}
-if [[ -n $WEB_BASE && ! $WEB_BASE =~ ^/([A-Za-z0-9._~-]+/)*$ ]]; then
-  echo "CINDY_WEB_BASE must be an absolute path ending in /, e.g. /app/cindy/" >&2
+WEB_BASE=${CINDY_WEB_BASE:-/app/cindy/}
+if [[ $WEB_BASE == / ]]; then
+  WEB_BASE=
+elif [[ ! $WEB_BASE =~ ^/([A-Za-z0-9._~-]+/)*$ ]]; then
+  echo "CINDY_WEB_BASE must be / or an absolute path ending in /, e.g. /app/cindy/" >&2
   exit 1
 fi
 NODE_ARCH=$([[ $ARCH == amd64 ]] && echo x64 || echo arm64)

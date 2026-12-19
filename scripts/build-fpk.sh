@@ -35,6 +35,10 @@ sed -e "s/@VERSION@/$VERSION/" -e "s/@PLATFORM@/$PLATFORM/" "$ROOT/fpk/manifest"
 # Host release (already pruned by build-host.sh) and the adapter, without its tests.
 mkdir -p "$STAGE/app/host" "$STAGE/app/adapter"
 tar -xzf "$TARBALL" -C "$STAGE/app/host" --strip-components=1
+if ! grep -q 'src="/app/cindy/assets/' "$STAGE/app/host/resources/web/index.html"; then
+  echo "Host renderer index.html was not built with CINDY_WEB_BASE=/app/cindy/ (rebuild Host first)." >&2
+  exit 1
+fi
 rsync -a --exclude test --exclude '*.test.mjs' "$ROOT/adapter/" "$STAGE/app/adapter/"
 chmod +x "$STAGE/cmd/"* "$STAGE/app/host/cindy-host" "$STAGE/app/host/bin/node"
 
