@@ -86,6 +86,26 @@ if (!harnesses.includes('claude-code-bin')) {
   }
 }
 
+// Chromium's headless runtime does not need the bundled DRM plugin or the
+// locales outside the three UI languages shipped by fnOS.
+const chromium = path.join(root, 'resources', 'chromium');
+if (fs.existsSync(chromium)) {
+  const widevine = path.join(chromium, 'WidevineCdm');
+  if (fs.statSync(widevine, { throwIfNoEntry: false })?.isDirectory()) {
+    removeTree('Chromium Widevine DRM plugin', widevine);
+  }
+
+  const locales = path.join(chromium, 'locales');
+  const keptLocales = new Set(['en-US.pak', 'zh-CN.pak', 'zh-TW.pak']);
+  if (fs.statSync(locales, { throwIfNoEntry: false })?.isDirectory()) {
+    for (const item of fs.readdirSync(locales, { withFileTypes: true })) {
+      if (item.isFile() && item.name.endsWith('.pak') && !keptLocales.has(item.name)) {
+        removeFile('unused Chromium locales', path.join(locales, item.name));
+      }
+    }
+  }
+}
+
 // Drop directories left empty.
 (function prune(dir) {
   for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
