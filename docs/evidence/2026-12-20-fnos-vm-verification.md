@@ -50,9 +50,16 @@
 - 覆盖全部 145 个历史提交（含未推送的 40 个）的 commit message 与 diff：无密码、Token、API Key、本机路径或真实内网 IP 泄漏。
 - 审计发现的缺口均已修复：补齐 Apache-2.0 `LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md` 并强制打入 `.fpk`（`app/legal/`）；在 `build-fpk.sh` 与 `release.yml` 固定 `@trimjs/web-app@0.6.0` SHA-256 校验；在 `build-host.sh` 校验 `upstream.lock` 并执行完整 `git clean -qfd`。
 
+## 8. `0.3.3` 重装复验（圆角官方图标 + 中文路径语义化）
+
+- 在 WSL2 整仓同步后打包 `cindy-0.3.3-cn-amd64.fpk`（412 MB，含 `de9487f` 路径修复、`b908faf` 圆角官方图标与 `app/legal/` Apache 法律文件），经应用中心图形界面默认「保留数据」卸载 `0.3.2` 后安装 `0.3.3`。
+- 实测结果（PASS）：
+  - 微信登录态与历史对话无损保留，启动即 `running`。
+  - 飞牛 Dock 与窗口标题栏显示圆角官方 Cindy 图标，与飞牛系统图标圆角一致。
+  - 文件管理器右键 `nas-guide.md` → **打开方式 → 交给 Cindy** 实时展示中文语义路径：`存储空间 1/cindy-fnos 的文件/1/nas-guide.md`（并保留下方原始路径 `/vol1/1000/1/nas-guide.md`）。
+
 ## 尚未验证
 
-- 含 `de9487f` 与圆角官方图标的新包在 `fnOS-dev` 上的视觉与中文语义路径复验
 - 已登录 iframe 内调用 `pickSharedFile` / `pickUserFile({ directory: false })` 授权并读取真实文件
 - 应用中心图形界面卸载向导 `wizard_remove_data=delete` 分支
-- GitHub Actions CI / Release 首跑（含 `ubuntu-24.04-arm`）与 x86 真机 NAS 终验
+- GitHub Actions Release 工作流（含 `ubuntu-24.04-arm`）与 x86 真机 NAS 终验
