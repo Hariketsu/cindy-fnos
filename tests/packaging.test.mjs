@@ -109,6 +109,33 @@ test('offline FPK without an SDK warns and retains the bridge fallback', t => {
   assert.ok(!fs.existsSync(file('app/adapter/bridge/sdk.js')));
 });
 
+for (const [source, locked, override, expected] of [
+  ['the pinned version', undefined, undefined, '0.1.192'],
+  ['an updated lock', '1.2.3', undefined, '1.2.3'],
+  ['an explicit override', '1.2.3', '1.2.4-rc_1.a-b', '1.2.4-rc_1.a-b'],
+]) {
+  test(`Host build forwards CINDY_HOST_VERSION from ${source}`, t => {
+    const { run, file, write } = sandbox(t);
+    if (locked) write('upstream.lock', read(file('upstream.lock')).replace(/^version=.*$/m, `version=${locked}`));
+    const result = run('build-host', 'amd64', { CINDY_HOST_VERSION: override });
+    assert.equal(result.status, 0, result.stderr);
+    const build = read(file('machine-command')).split('\n').find(line => line.includes('pnpm --filter @cindy/host build'));
+    assert.ok(build.split('pnpm')[0].split(/\s+/).includes(`CINDY_HOST_VERSION=${expected}`), build);
+  });
+}
+
+for (const version of [undefined, '', 'v0.1.192', '1.2', '1.2.3-', '1.2.3+meta', '1.2.3; exit 0', '1.2.3\nwhoami']) {
+  test(`Host rejects ${version === undefined ? 'a malformed lock version' : JSON.stringify(version)} before starting the machine`, t => {
+    const { run, file, write } = sandbox(t);
+    if (version === undefined) write('upstream.lock', read(file('upstream.lock')).replace(/^version=.*$/m, 'version=bad'));
+    const result = run('build-host', 'amd64', { CINDY_HOST_VERSION: version });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /CINDY_HOST_VERSION/);
+    assert.ok(!fs.existsSync(file('machine-started')));
+    assert.ok(!fs.existsSync(file('machine-command')));
+  });
+}
+
 test('Host rejects unknown architecture before starting the machine', t => {
   const { run, file } = sandbox(t);
   const result = run('build-host', 'x86_64');

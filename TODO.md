@@ -12,6 +12,7 @@
 - [x] Adapter（`adapter/`）：网关 Unix Socket → Host；管理员校验、前缀剥离、Origin 自检后丢弃、bearer 注入、白名单、iframe 头、503/403 页、从 `host-endpoint.json` 发现端口；支持 `bridge/` 注入与 `.png`/`.webp` 品牌图；`build-fpk.sh` 默认启用原版网页登录（`CINDY_FNOS_ADAPTER_LOGIN=0`，设 `1` 可回退 Adapter CLI 登录页）
 - [x] 构建脚本与生命周期适配 `v0.1.192`：`scripts/build-host.sh` 支持 `CINDY_HOST_REGION`（默认 `cn`，可选 `global`）并同步传给 Vite 与 `@cindy/host build --region`；`fpk/cmd/main` 优先读取 `release.json` 区域避免 `HOST_REGION_MISMATCH`；`scripts/dev-vm/kvm.sh` 与 `vm-ssh.sh` 支持运行时端口覆盖（`FNOS_VM_PORT`）
 - [x] **离线打包与网页入口回归测试**：`node --test adapter/test/ bridge/test/ tests/`，检查 Host 构建参数、fpk 暂存内容、原版登录默认值、首页全部脚本与链接的前缀及实际响应、桥接注入与请求头边界。模拟 Host 和 fnpack，未验证真实 SDK 授权。
+- [x] Host 构建使用 `upstream.lock` 的版本号，校验 `CINDY_HOST_VERSION` 后传给上游打包命令。已离线验证构建参数，实际 `release.json` 和界面页脚待下次构建验收。
 - [x] 产物瘦身：`scripts/prune-host.mjs`（`v0.1.192` 裁剪后仅剩 19,906 文件）
 
 进行中 / 下一步（按顺序）：

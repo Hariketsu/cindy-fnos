@@ -99,6 +99,7 @@ scripts/build-host.sh arm64     # Mac 开发 VM 用；x86 开发 VM / 真机用 
 
 脚本会在 Debian 12 构建机 `cindy-build-<arch>` 中运行（macOS 默认用 OrbStack，Linux/WSL2 默认用 Docker `debian:bookworm` 容器并挂载命名卷持久化缓存；可用 `CINDY_BUILD_BACKEND=orb|docker` 覆盖，或 `CINDY_BUILD_MACHINE` 指定已有机器/容器），安装上游锁定的 Node 和 pnpm，拉取 `upstream.lock` 中的 commit，打上 `patches/` 里的补丁，再依次构建 Renderer 和 Host（只打包 Pi 和 ripgrep），产物输出到 `build/host/cindy-host-linux-<arch>.tar.gz`。
 
+- 升级上游时一起更新 `upstream.lock` 的 `commit` 和 `version`。`version` 写入 Host 的 `release.json`，供界面显示。可用 `CINDY_HOST_VERSION` 覆盖，与飞牛包版本 `CINDY_FNOS_VERSION` 独立。
 - 用 Debian 12：飞牛基于 Debian 12（glibc 2.36），而产物里的原生模块是在构建机上编译的。
 - 首次运行时 `pnpm install` 要下载全部 harness，大约 20 分钟。
 - 只安装构建机自己平台的原生包：上游 `pnpm-workspace.yaml` 的 `supportedArchitectures` 会装上 Windows、macOS 和 x64 的可选包（约 2GB），`build-host.sh` 与 `upstream-check.sh` 安装时加 `--os=linux --cpu=<本机架构>`。pnpm 11 在每次 `run`／`exec` 前会按 yaml 检查并重装依赖，两个脚本都设了 `pnpm_config_verify_deps_before_run=false`，否则这些包又会被装回来。Host 产物不包含这些包，不受影响。

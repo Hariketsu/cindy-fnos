@@ -34,7 +34,7 @@ tar -cf "$PWD/cindy.fpk" -C "$3" .
   write('bin/npm', '#!/bin/sh\nexit 1\n', 0o755); // Offline even with a cold cache.
   // Capture the complete machine command, stopping before any VM, container or download.
   write('scripts/lib/build-machine.sh', `cindy_free_gb() { echo 100; }
-cindy_ensure_machine() { :; }
+cindy_ensure_machine() { touch "$ROOT/machine-started"; }
 cindy_run_in_machine() { printf '%s\\n' "$2" > "$ROOT/machine-command"; }
 `);
   function run(script, arch, env = {}) {
