@@ -1,5 +1,47 @@
 #!/bin/bash
 
-### This script is called after the user uninstalls the application.
+# CLI uninstalls and unknown wizard values must preserve the profile and its key.
+[ "${wizard_remove_data:-}" = delete ] || exit 0
+[ "${TRIM_APP_STATUS:-UNINSTALL}" = UNINSTALL ] || exit 0
+export PATH=/usr/bin:/bin
 
-exit 0
+fail() {
+  if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+    printf '%s\n' "$1" > "$TRIM_TEMP_LOGFILE"
+  else
+    printf '%s\n' "$1" >&2
+  fi
+  exit 1
+}
+
+# Match all three private directories to Cindy's installation on the same volume.
+volume=${TRIM_APPDEST%/@appcenter/cindy}
+if [[ "$volume" != /* || "$volume" == / ||
+      "$TRIM_APPDEST" != "$volume/@appcenter/cindy" ||
+      "$TRIM_PKGVAR" != "$volume/@appdata/cindy" ||
+      "$TRIM_PKGETC" != "$volume/@appconf/cindy" ||
+      "$TRIM_PKGHOME" != "$volume/@apphome/cindy" ]]; then
+  fail '无法确认 Cindy 的应用目录，未删除任何数据。请检查应用安装位置后重试。'
+fi
+
+enter_private_dir() {
+  cd -P -- "$1" && [[ "$PWD" == "$1" && -r . && -w . && -x . ]]
+}
+
+# Reject symlinks and missing roots before deleting anything. Keep the key until last.
+dirs=("$TRIM_PKGVAR" "$TRIM_PKGHOME" "$TRIM_PKGETC")
+for dir in "${dirs[@]}"; do
+  (enter_private_dir "$dir") || fail 'Cindy 的应用目录无效或不可访问，未删除任何数据。请检查存储卷和目录权限后重试。'
+done
+
+# Recheck from inside each directory. Never follow links into a shared workspace.
+clear_private_dir() (
+  enter_private_dir "$1" || exit 1
+  find -P . -xdev -mindepth 1 -delete || exit 1
+  # BSD find can exit successfully even when unlink fails.
+  remaining=$(find . -mindepth 1 -print -quit) && [ -z "$remaining" ]
+)
+
+for dir in "${dirs[@]}"; do
+  clear_private_dir "$dir" || fail '未能清空 Cindy 的应用目录，部分数据可能已删除。请检查目录权限后重试。'
+done
