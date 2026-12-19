@@ -61,9 +61,9 @@ flowchart TB
 | Web shim | 上游 `apps/web/shim.js` + `patches/0004` | 在浏览器中提供 `window.electronAPI`，转发到 Host；`0004` 让请求带上子路径前缀 | 已实现 |
 | Cindy Host | 上游 `apps/host` + `patches/` | Agent Runtime（只打包 Pi）、任务与消息、凭据、数据库、Chromium | 已实现 |
 | fnOS Adapter | 本项目 `adapter/` | 飞牛网关与 Host 之间的身份、路由与安全边界；Cindy 之外的页面（登录、未就绪、错误） | 已实现 |
-| `cmd/main` | 本项目 `fpk/cmd/main` | 启停 Host 与 Adapter、设置 `PATH`（飞牛启动脚本时可能不带）、生成凭据密钥、按版本确定登录方式、编排网页登录 | 已实现 |
-| 安装向导 | 本项目 `fpk/wizard/install`、`cmd/install_callback` | 选择 Cindy 版本（中国大陆版 / 国际版），写入 `$TRIM_PKGETC/region` | 已实现 |
-| fnos-bridge | 本项目 `bridge/` | 用飞牛 JS SDK 覆盖依赖 Electron 原生能力的 `electronAPI` 方法（见第 5 节） | P2 |
+| `cmd/main` | 本项目 `fpk/cmd/main` | 启停 Host 与 Adapter、设置 `PATH`、生成凭据密钥、优先读取 `release.json` 确定构建区域、提供可选 CLI 登录回退 | 已实现 |
+| 安装向导 | 本项目 `fpk/wizard/install`、`cmd/install_callback` | 安装向导配置（`v0.1.192` 起区域由构建时 `release.json` 锁定） | 已实现 |
+| fnos-bridge | 本项目 `bridge/fnos-bridge.js` | 在飞牛 iframe 中用 `@trimjs/web-app` 覆盖目录/文件选择器、打开产物与窗口标题；独立浏览器中静默降级（见第 5 节） | 已实现（核心项） |
 
 ## 3. 一次请求经过什么
 
@@ -95,7 +95,9 @@ sequenceDiagram
 
 ## 4. 首次登录
 
-上游 `cindy-host login` 是命令行登录，并且要求 Host 未运行。Adapter 提供一个原版风格的网页登录页，由 `cmd/main` 在后台完成这套流程。等上游 Host 支持网页端登录（[#10600](https://github.com/makecindy/cindy/issues/10600)）后，这一层可以去掉。
+默认启用原版 Cindy 网页登录（`patches/0005` 复用 `v0.1.192` 主干 `createHostLoginFlow` 与 `adoptCompletedLogin`，在同一个 Host 进程内完成手机号/邮箱验证码、微信/Google/Apple 社交登录、企业 SSO、账号选择、绑定与退出后原页重登，无需重启 Host）。
+
+如需回退到旧的命令行登录包装页（`/_fnos/login`），构建 fpk 时设置 `CINDY_FNOS_ADAPTER_LOGIN=1`，Adapter 会调用 `cmd/main host-login` 停 Host → `cindy-host login --no-open` → 重启 Host。
 
 ```mermaid
 sequenceDiagram
@@ -129,17 +131,17 @@ sequenceDiagram
 - **应用停止时**，`cmd/main` 用 `SIGUSR1` 让进行中的登录直接放弃，不再重启 Host。
 - **已知限制**：中国大陆版微信登录遇到「需绑定手机号 / 选择账号」时失败（上游 [#10599](https://github.com/makecindy/cindy/issues/10599)）。
 
-## 5. 飞牛原生能力（P2）
+## 5. 飞牛原生能力（`bridge/fnos-bridge.js`）
 
-Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里显示为不可用。fnos-bridge 计划用飞牛开放 API 补上这些能力，在 Cindy shim 之后加载（Adapter 已预留注入位置 `EXTRA_SCRIPTS`）：
+Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里显示为不可用。`bridge/fnos-bridge.js` 在 Cindy shim 之后加载（由 Adapter 自动注入 `/_fnos/fnos-bridge.js` 并提供 `/_fnos/sdk.js`），通过 `Proxy` 包装 `window.electronAPI`，在飞牛桌面 iframe（`window.top !== window` 且 `sdk.getPlatformConfig()` 成功）中启用以下原生能力：
 
-| 能力 | 桌面版 | 飞牛版 |
-|---|---|---|
-| 选择工作目录 | Electron `dialog` | `pickSharedFile({directory:true})`，选中后系统自动授予应用用户访问权限 |
-| 打开文件 / 在文件夹中显示 | `shell.openPath` / `showItemInFolder` | `openFile` / `openFileManager` |
-| 主题、语言 | 跟随操作系统 | `getPlatformConfig` + `$on('os/theme' / 'os/language')` |
-| 窗口标题 | `BrowserWindow.setTitle` | `setTitle`，跟随当前任务名 |
-| 路径展示 | 本地路径 | `convertPath`：`/vol1/1000/...` → 「我的文件/...」 |
+| 能力 | 桌面版 | 飞牛版 | 状态 |
+|---|---|---|---|
+| 选择工作目录 / 文件 | Electron `dialog.showOpenDirectory/File/Resource` | `sdk.pickSharedFile(...)`，选中后系统自动授予应用用户访问权限 | 已实现 |
+| 打开文件 / 在文件夹中显示 | `openPath` / `showItemInFolder` | `sdk.openFile`（降级 `sdk.openFileManager`）/ `sdk.openFileManager`；HTTP(S) 链接用 `window.open` | 已实现 |
+| 窗口标题 | `BrowserWindow.setTitle` | `MutationObserver` 同步 `document.title` 至 `sdk.setTitle` | 已实现 |
+| 主题、语言 | 跟随操作系统 | `sdk.getPlatformConfig()` 已在启动探针中读取，事件联动待补 | 部分实现 |
+| 路径展示 | 本地路径 | 后端 `trim.file.convertPath` | 待实现 |
 
 如果当前环境不支持 JS SDK（系统版本低于 1.2.0401、在独立浏览器中打开、手机 App），则静默退回 shim 原本的行为。
 

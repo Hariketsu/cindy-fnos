@@ -1,6 +1,6 @@
 # 适配计划
 
-> 最近更新：2026-11-17 · 上游基线：`makecindy/cindy@fe0daea`
+> 最近更新：2026-12-19 · 上游基线：`makecindy/cindy@1387bd356f`（`v0.1.192`）
 >
 > 本文记录**做什么、按什么顺序做、每一步怎样才算完成**。系统如何工作见 [architecture.md](architecture.md)，
 > 开发与验证环境见 [development.md](development.md)，当前进度见根目录 [TODO.md](../TODO.md)。
@@ -15,7 +15,7 @@
 | 议题 | 决定 | 原因 |
 |---|---|---|
 | UI 路线 | 复用 Cindy 原版 Renderer + 无界面 Cindy Host | 界面像素级一致且由用户浏览器渲染；不选 Electron + 远程画面（输入法、清晰度、延迟都会打折扣） |
-| 上游关系 | 上游优先：不 fork，锁定 commit；缺的能力先写 issue、再提关联 issue 的 PR（都先经用户审阅），等待期间才用 `patches/` 小补丁 | 降低长期跟进成本，让功能随上游完善 |
+| 上游关系 | 上游解耦，按发版节奏升级 `upstream.lock`；已提 PR 被动等待维护者确认，不阻塞本地产品迭代，缺失能力以聚焦的 `patches/` 过渡 | 避免被上游确认门长队拖停，同时保持不长期 fork |
 | 账号 | 贴合官方，使用 Cindy 账号登录（Host 的官方用法） | 账号承载远程访问、手机遥控、模型共享等核心价值 |
 | 开发期模型 | 使用 Cindy 账号提供的模型（Cindy AI，已用 GLM 5.3 Flash 走通）；自带 Key 的 DeepSeek 供应商待上游 Host 支持后再接入（[#10644](https://github.com/makecindy/cindy/issues/10644)） | 原计划用用户的临时 DeepSeek Key 以不消耗 Cindy 额度，但网页端保存自定义供应商需要的 Host 接口尚不存在（2026-11-15） |
 | 内置 Agent | **只内置 Pi**（另带 ripgrep 工具），不内置 Claude Code、Codex | 用户要求；也能减小包体积 |

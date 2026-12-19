@@ -3,26 +3,28 @@
 > 本文回答：还有什么没完成？什么最重要？哪些决定暂缓？
 > 完成一项就更新状态；阶段划分与验收标准见 [docs/plan.md](docs/plan.md)，最近一次交接见本机的 `handoff/`（不入库）。
 
-## 当前阶段：P1 · MVP 应用包
+## 当前阶段：P1 收尾 & P2 飞牛原生整合（已升级至上游 `v0.1.192`）
 
 已完成：
 
-- [x] Adapter（`adapter/`）：网关 Unix Socket → Host；管理员校验、前缀剥离、Origin 自检后丢弃、bearer 注入、白名单、iframe 头、503/403 页、从 `host-endpoint.json` 发现端口；网页登录页与品牌图片路由。25 个测试（`node --test adapter/test/`）
-- [x] Web 子路径（`patches/0004` + `CINDY_WEB_BASE=/app/cindy/`）：无头 Chromium 中原版界面在前缀下加载，113 个请求无一越出前缀
-- [x] 凭据密钥文件（`patches/0003`）：VM 中 Runtime 越过密钥环，变为 `uninitialized`
-- [x] 产物瘦身：`patches/0002`（完整复制后去重）+ `scripts/prune-host.mjs`
+- [x] **上游基线升级至 `v0.1.192`（`1387bd356f`）与本地补丁重构**（2026-12-19）：与上游确认门解耦，不再等待外部 PR 合入阻塞产品推进。重构补丁 `0003`、`0004`、`0005`（复用主干 `createHostLoginFlow` + `adoptCompletedLogin`，支持中国大陆版手机号验证码 / 微信 / Apple / SSO 与国际版邮箱 / Google / Apple）、`0007`（复用主干 `providerCustom` / `providerCatalog` / `providerFetchSources`，支持自定义供应商增删改、断开、模型发现、连接测试与跨标签页 SSE 刷新），删除已合入的 `0006`，新增修复 `v0.1.192` Web shim 启动黑幕死锁的 `0008`。WSL2 `typecheck` + 140/140 定向单测 + `web-shim.test.mjs` 34/34 + `engineering-guards`（15 严规 0 违例）+ `hold-classification` 3/3 全绿。`cindy-0.2.0-amd64.fpk`（412 MiB，19,927 文件 / 1.1 GiB）已在 KVM `fnOS-dev` 上完成安装、启停、端点安全边界与真实浏览器视觉验收，见 [证据](docs/evidence/2026-12-19-v0.1.192-upgrade-and-bridge.md)
+- [x] **P2 飞牛原生桥接 `bridge/fnos-bridge.js`**（2026-12-19）：通过 Proxy 包裹 `window.electronAPI` 接入 `@trimjs/web-app@0.6.0`（`dialog.showOpenDirectory/File/Resource`、`openPath`、`showItemInFolder`、`setTitle`），`fpk/manifest` 开启 `micro_app=true`、`fpk/config/resource` 声明文件开放 API scope；iframe 中实测 `window.__fnosBridge.active === true`，独立新标签页静默降级为 `false`。31 个测试（`node --test adapter/test/ bridge/test/`）全部通过
+- [x] Adapter（`adapter/`）：网关 Unix Socket → Host；管理员校验、前缀剥离、Origin 自检后丢弃、bearer 注入、白名单、iframe 头、503/403 页、从 `host-endpoint.json` 发现端口；支持 `bridge/` 注入与 `.png`/`.webp` 品牌图；`build-fpk.sh` 默认启用原版网页登录（`CINDY_FNOS_ADAPTER_LOGIN=0`，设 `1` 可回退 Adapter CLI 登录页）
+- [x] 构建脚本与生命周期适配 `v0.1.192`：`scripts/build-host.sh` 支持 `CINDY_HOST_REGION`（默认 `cn`，可选 `global`）并同步传给 Vite 与 `@cindy/host build --region`；`fpk/cmd/main` 优先读取 `release.json` 区域避免 `HOST_REGION_MISMATCH`；`scripts/dev-vm/kvm.sh` 与 `vm-ssh.sh` 支持运行时端口覆盖（`FNOS_VM_PORT`）
+- [x] 产物瘦身：`scripts/prune-host.mjs`（`v0.1.192` 裁剪后仅剩 19,906 文件）
 
 进行中 / 下一步（按顺序）：
 
 1. [x] **集成构建并装进 VM**（2026-11-15）：fpk 装进 volume 2，飞牛桌面两个入口都打开原版界面（未登录状态），请求全部留在前缀内，见 [证据](docs/evidence/2026-11-15-p1-integration-install.md)
 2. [x] **网页首次登录**（2026-11-15）：安装向导选择版本（中国大陆版：微信；国际版：Google、Apple）；Adapter 的 `/_fnos/login`（原版风格）运行 `cmd/main host-login <方式>`（停 Host → `cindy-host login --no-open` → 重启 Host），`/connect` 也转到登录页。国际版 Apple 登录成功进入主界面，见 [证据](docs/evidence/2026-11-15-p1-integration-install.md)；中国大陆版微信登录受上游限制失败（见「上游事项」）
-3. [ ] **P1 验收**：2026-11-17 用 `upstream.lock`=`fe0daea` + 补丁 `0003`～`0007` 的 fpk 0.1.4（测试包去掉了 Adapter 登录，改用原版登录页）在开发 VM 上验收：网页 Apple 登录与登出后再登录、GLM 5.3 Flash 流式回复、权限确认、停止、DeepSeek 自带 Key、强制断电重启后自启并保持登录与凭据，均通过（证据待写入 `docs/evidence/`）。应用中心「手动安装 → 从电脑上传」从 0.1.4 升级到 0.1.5 通过，数据、凭据密钥、登录和供应商都保留。待做：卸载；`fnos-cli power reboot` 后 VM 黑屏 6 分钟以上未起来、强制断电后正常，原因未查明（Cindy 停止流程有 31 秒上限，基本排除），卸载前再复现一次
-4. [ ] **自带 API Key 的供应商（DeepSeek）**：网页端「添加供应商」能列出 DeepSeek 预设，但保存调用的 `maker.createCustomProvider` 在 Host 与 shim 中都未实现，暂时只能用 Cindy 账号内置的模型（含 Cindy AI 提供的 DeepSeek V4）。已提功能建议 [#10644](https://github.com/makecindy/cindy/issues/10644)，分诊已认可方向并欢迎提 PR；选定 C 路线：先在 issue 下问维护者写通道走契约通道还是通用 IPC 通道，已发评论（2026-11-15，[链接](https://github.com/makecindy/cindy/issues/10644#issuecomment-6896283058)），等维护者答复
+3. [ ] **0.2.0 登录态全链路真机验收（需维护者账号）**：在 KVM `fnOS-dev`（已装好 `cindy 0.2.0` 运行中）用中国大陆版手机号 / 微信完成真实登录，验证流式对话、权限确认、自带 DeepSeek Key 创建自定义供应商与模型拉取、退出后原页重登、在已登录界面点选目录触发飞牛原生 `pickSharedFile` 对话框、以及 ext4（64KB 簇）实测体积
+4. [ ] **P2 其余飞牛原生整合**：右键文件「交给 Cindy」与交接页、卸载向导（询问是否保留数据/凭据）、严格 CSP、安装向导按构建版本提示（不再提供与包区域不匹配的选项）
+5. [ ] **P3 真机与发布**：在维护者 x86 真机 NAS 验收；配置 GitHub Actions 发布 x86 + ARM Release
 
-Adapter 集成时要验证 / 加固（子代理 A 提出）：
+Adapter 集成时要验证 / 加固：
 
 - [ ] 真实网关在 GET 和 SSE 请求上是否带 Origin
-- [ ] Host 意外退出后端口被他人占用时，bearer 可能发错对象：发送 `X-Cindy-Host-Instance`，409 时重读 endpoint
+- [x] ~~Host 意外退出后端口被他人占用时发送 `X-Cindy-Host-Instance`~~（2026-12-19 核实 `v0.1.192` `server.mjs:221`：发送 `x-cindy-host-instance` 配合 loopback 无 Origin 和 Bearer 会使请求被视作 `isTrustedNativeClient`，不得为普通 Web 请求附加该头，继续由 `CLIENT_DROP` 丢弃）
 - [ ] 同一 NAS 其他端口的页面被视为同源（Origin 只比较主机名）
 
 其他未决：
@@ -49,19 +51,20 @@ Adapter 集成时要验证 / 加固（子代理 A 提出）：
 |---|---|---|---|---|
 | 构建时可选 harness | 已删除 | [#10404](https://github.com/makecindy/cindy/issues/10404) | [#10418](https://github.com/makecindy/cindy/pull/10418) | **已合入**（2026-11-13，`a54e488`）；`upstream.lock` 已移到 `b975dc3`，补丁已删除 |
 | 依赖复制去重 | 已删除 | [#10406](https://github.com/makecindy/cindy/issues/10406) | [#10419](https://github.com/makecindy/cindy/pull/10419) | **已合入**（2026-11-15，`88941ba`）；lock 已移到 `fe0daea`，补丁已删除 |
-| 从文件读取凭据密钥 | `0003` | [#10417](https://github.com/makecindy/cindy/issues/10417) | [#10429](https://github.com/makecindy/cindy/pull/10429) | 原确认门 `#10437`（及 `#10417`）在 12-04 上游批量清理中被关闭；12-05 自动重建确认门 [#15881](https://github.com/makecindy/cindy/issues/15881)，`dash-s-cindy` 建议直接 Approve；12-06 已在 `#15881` 补充无 Secret Service Linux 整机重启免重登实机证据。2026-12-08 变基到 `cad544912e`（`5b08b1488b`、`42455f7cda`），清理普通注释适配 `#16487` 零注释门禁，并改 `statSync` 为 `{ bigint: true }`（`0o077n`）满足 `prodNonBigintInode` 门禁，上游 CI 33/33 全绿，等待维护者 Approve |
+| 从文件读取凭据密钥 | `0003` | [#10417](https://github.com/makecindy/cindy/issues/10417) | [#10429](https://github.com/makecindy/cindy/pull/10429) | 确认门 [#15881](https://github.com/makecindy/cindy/issues/15881) `OPEN`（被动等待维护者 Approve；上游 12-18 `#22117` 合入导致 PR 冲突，暂不追 main）。本地 `0003` 已迁至 `v0.1.192` |
 | Host 发行包缺 semver／picomatch | 已删除 | [#10587](https://github.com/makecindy/cindy/issues/10587) | [#10589](https://github.com/makecindy/cindy/pull/10589) | **已合入**（2026-11-15，`e1f4b6a`） |
 | 网页端启动检查要求 Claude Code+Codex | 已删除 | [#10597](https://github.com/makecindy/cindy/issues/10597) | [#10598](https://github.com/makecindy/cindy/pull/10598) | **已合入**（2026-11-15，`6b0baae`） |
-| Web 子路径部署 | `0004` | [#10614](https://github.com/makecindy/cindy/issues/10614) | [#11047](https://github.com/makecindy/cindy/pull/11047) | 确认门 [#12792](https://github.com/makecindy/cindy/issues/12792) 仍 `OPEN`。2026-12-08 变基到 `69791ca780`（`80f2e62044`），解决 `#16487` 全仓去注释冲突并清理新增普通注释，上游 CI 40/40 全绿，等待维护者 Approve |
-| Web 首次登录（第一阶段） | `0005` | [#10600](https://github.com/makecindy/cindy/issues/10600) | [#11048](https://github.com/makecindy/cindy/pull/11048) | 确认门 [#11075](https://github.com/makecindy/cindy/issues/11075)（及 `#10600`）在 12-04 批量清理中被关闭；PR 仍 `OPEN` 但与主干冲突，且撞上 #11629（25b）的 Skill 投影账号边界硬约束（常驻 `serve` 禁止提交 owner），2026-11-25 在 `#11075` 提出的三种方案尚无回复，暂不追主干变基 |
-| Host 登录结果非 ok 时失败 | — | [#10599](https://github.com/makecindy/cindy/issues/10599) | [#10704](https://github.com/makecindy/cindy/pull/10704) | **已合入**（2026-11-16，`a3028c0`）；只改 Host，没有本地补丁。`upstream.lock` 前移过 `a3028c0` 后，CLI 报错才会说明缺哪一步；微信未绑定手机号的账号仍需先在桌面版完成绑定 |
-| Host 手机号／邮箱登录 | — | 并入 [#10600](https://github.com/makecindy/cindy/issues/10600) | — | cn 提供手机号、微信、Apple，global 提供邮箱、Apple、Google（`/api/auth/providers`）；`cindy-host login` 只支持社交登录，已在 #10600 中提出 |
-| Host 本地模式（无账号） | `0006`（待删） | [#10601](https://github.com/makecindy/cindy/issues/10601) | [#11049](https://github.com/makecindy/cindy/pull/11049) | 隐藏「跳过登录」的 #11049 **已合入**（2026-11-17，`cf427d2`），`upstream.lock` 前移过它后删除 `0006`；12-03 `#10601` 被上游误以 `#11049` 为由关闭（本地模式本身尚未实现，本项目已暂缓） |
-| 只打包部分 agent 时模型目录失败 | 已删除 | [#10640](https://github.com/makecindy/cindy/issues/10640) | [#10642](https://github.com/makecindy/cindy/pull/10642) | **已合入**（2026-11-15，`ae78647`）；`upstream.lock` 已移到 `ae78647`。PR 的手工验证未补，合入前未要求 |
+| Web 子路径部署 | `0004` | [#10614](https://github.com/makecindy/cindy/issues/10614) | [#11047](https://github.com/makecindy/cindy/pull/11047) | 旧确认门 `#12792` 12-10 超期关闭；12-17 重建新确认门 [#21420](https://github.com/makecindy/cindy/issues/21420)（`dash-s-cindy` 建议直接 Approve，被动等待）。本地 `0004` 已迁至 `v0.1.192` |
+| Web 首次登录（第一阶段） | `0005` | [#10600](https://github.com/makecindy/cindy/issues/10600) | [#11048](https://github.com/makecindy/cindy/pull/11048) | 12-17 重建新确认门 [#21652](https://github.com/makecindy/cindy/issues/21652)（`dash-s-cindy` 认可方向并指向主干 `#15606` 的 `withHostOwnerCommit` / `adoptCompletedLogin`，被动等待）。本地 `0005` 已按 `v0.1.192` 新机制重构 |
+| Host 登录结果非 ok 时失败 | — | [#10599](https://github.com/makecindy/cindy/issues/10599) | [#10704](https://github.com/makecindy/cindy/pull/10704) | **已合入**（2026-11-16，`a3028c0`）；`upstream.lock` 已升至 `v0.1.192` 包含此修复 |
+| Host 手机号／邮箱登录 | `0005` | 并入 [#10600](https://github.com/makecindy/cindy/issues/10600) | — | `v0.1.192` 主干 `login-flow.ts` 已支持手机号/邮箱验证码、账号选择与绑定，本地 `0005` 已向网页端打通 |
+| Host 本地模式（无账号） | 已删除 | [#10601](https://github.com/makecindy/cindy/issues/10601) | [#11049](https://github.com/makecindy/cindy/pull/11049) | `#11049` **已合入**（`cf427d2`），`upstream.lock` 升至 `v0.1.192` 后已删除 `0006` |
+| 只打包部分 agent 时模型目录失败 | 已删除 | [#10640](https://github.com/makecindy/cindy/issues/10640) | [#10642](https://github.com/makecindy/cindy/pull/10642) | **已合入**（2026-11-15，`ae78647`） |
 | 模型选择器崩溃（`modelGroups.get` 返回 null） | 已删除 | [#10641](https://github.com/makecindy/cindy/issues/10641) | [#10643](https://github.com/makecindy/cindy/pull/10643) | **已合入**（2026-11-15，`dcecfa5`） |
-| 网页端添加自带 Key 的供应商 | `0007` | [#10644](https://github.com/makecindy/cindy/issues/10644) | [#11050](https://github.com/makecindy/cindy/pull/11050) | 确认门 [#11079](https://github.com/makecindy/cindy/issues/11079)（及 `#10644`）在 12-04 批量清理中被关闭；PR 仍 `OPEN` 但随主干推进再次冲突，待上游重心进入 Web 阶段或确认门重启后再跟进变基 |
+| 网页端添加自带 Key 的供应商 | `0007` | [#10644](https://github.com/makecindy/cindy/issues/10644) | [#11050](https://github.com/makecindy/cindy/pull/11050) | 12-17 重建新确认门 [#21653](https://github.com/makecindy/cindy/issues/21653)（`dash-s-cindy` 建议 Approve，被动等待）。本地 `0007` 已按 `v0.1.192` 的 `#16245`/`#19639` 重构，覆盖预设/CRUD/模型拉取/连接测试 |
+| Web shim 启动遮罩死锁（`v0.1.192` 回归） | `0008` | 待提 | — | `v0.1.192` `apps/web/shim.js` 对 `authGetOrgSplashSync` 与 `localDb.migration.observeHost` 返回 truthy Promise 导致黑幕遮罩永不退出；本地已补丁修复并验证 |
 
-2026-12-08：上游主干已密集推进到 Host 阶段 4（Batch 4F / 5D / 6C / 6E / 6G / 6H / 6Q / 7A），并于 12-07 合入 `#16487` 全仓零普通注释清理与 `noOrdinaryComments` CI 严规门禁。`#10429`（`42455f7cda`，含 `prodNonBigintInode` 适配）与 `#11047`（`80f2e62044`）均已变基适配并推送，上游 CI 双双全绿（`#10429` 33/33、`#11047` 40/40），继续等待维护者在 `#15881` / `#12792` Approve。`#11048`、`#11050` 维持暂缓；本地补丁仍是 `fe0daea` 上的旧代码，lock 何时前移待定。
+2026-12-19：上游策略调整为**与确认门解耦**：4 个待审 PR（`#10429`、`#11047`、`#11048`、`#11050`）按上游 12-17 提示进入纯被动等待，等人类维护者正式 Approve / Request Changes 再响应；本仓库按自身发版节奏主动将 `upstream.lock` 升至 `v0.1.192`（`1387bd356f`），在本地维护薄补丁 `0003`、`0004`、`0005`、`0007`、`0008` 并继续推进 P2/P3 产品交付。
 
 流程：先写 issue，再提关联 issue 的 PR；草稿放在 `docs/upstream/<序号>-<主题>/`（已合入或关闭的移到 `archive/`），经用户审阅后才提交。PR 分支在本地 `.upstream/cindy`，从用户的 fork `Hariketsu/cindy` 提交；本地补丁由 `.upstream/cindy` 的集成分支从 `upstream.lock` 的 commit 起按补丁编号依次合入 #10429（`0003`）、#11047（`0004`）、#11048（`0005`）、#11049（`0006`）、#11050（`0007`），逐段导出每个合并提交，必须与 PR 代码一致。几个 PR 都改了网页 shim，合并时的冲突解法写在集成分支的合并提交里；任何一个 PR 合入后，其余的变基并重新导出。
 
