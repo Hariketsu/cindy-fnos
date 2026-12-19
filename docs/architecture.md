@@ -91,6 +91,7 @@ sequenceDiagram
 
 - **白名单**（`adapter/lib/routes.mjs`）：只转发首页、`/shim.js`、`/assets/`、`/events`、`/chat`、`/api/`、`/health` 和 Renderer 的静态文件。`/control`、`/connect`、`/web` 等配对与控制接口一律不转发。
 - **端口发现**：Host 每次启动的端口可能不同，Adapter 从 Host 写出的 `host-endpoint.json` 读取，Host 重启后重新读取。
+- **首页**：`/` 和 `/index.html` 都请求 Host 的 `/`，由 Host 添加启动数据和 shim。Adapter 请求未压缩的 HTML，在 shim 之前设置 `window.__CINDY_BASE__`，并在其后插入已打包的 `fnos-bridge.js`。
 - **Host 未就绪或请求被拒**：Adapter 返回自己的 503 / 403 页面，而不是白屏。
 
 ## 4. 首次登录
@@ -137,7 +138,7 @@ Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里�
 
 | 能力 | 桌面版 | 飞牛版 | 状态 |
 |---|---|---|---|
-| 选择工作目录 / 文件 | Electron `dialog.showOpenDirectory/File/Resource` | `sdk.pickSharedFile(...)`，选中后系统自动授予应用用户访问权限 | 已实现 |
+| 选择工作目录 / 文件 | Electron `dialog.showOpenDirectory/File/Resource` | `showOpenDirectory` 和 `showOpenResource` 用 `sdk.pickSharedFile` 授权目录，`showOpenFile` 用 `sdk.pickUserFile({ directory: false })` 仅授权选中的文件 | 已接入，实际文件授权待验收 |
 | 打开文件 / 在文件夹中显示 | `openPath` / `showItemInFolder` | `sdk.openFile`（降级 `sdk.openFileManager`）/ `sdk.openFileManager`；HTTP(S) 链接用 `window.open` | 已实现 |
 | 窗口标题 | `BrowserWindow.setTitle` | `MutationObserver` 同步 `document.title` 至 `sdk.setTitle` | 已实现 |
 | 主题、语言 | 跟随操作系统 | `sdk.getPlatformConfig()` 已在启动探针中读取，事件联动待补 | 部分实现 |
