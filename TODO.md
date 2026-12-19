@@ -2,25 +2,19 @@
 
 > 本文只保留**尚未完成**的事项与**暂缓的决定**；阶段定义见 [docs/plan.md](docs/plan.md)，验收记录见 `docs/evidence/`，最近一次交接见本机的 `handoff/`（不入库）。
 
-## 当前待办（P2 实测收尾 → P3 发布）
+## 当前待办（P2 收尾 → P3 发布）
 
-### 1. 开发 VM（`fnOS-dev`）实测补齐
-- [ ] **已登录全链路交互实测**：自带 Key 创建自定义供应商（如 DeepSeek）与模型拉取、退出登录后原页重新登录、重启 VM 后自动恢复。
-- [ ] **飞牛原生文件与交接实测**：在飞牛 iframe 中实际选择目录（`pickSharedFile`）与单个文件（`pickUserFile({ directory: false })`），确认包用户读取权限与带扩展名目录识别；在飞牛文件管理器右键文件点击「打开方式 → 交给 Cindy」验证交接页和路径语义化（`trim.file.convertPath`）。
-- [ ] **卸载向导实测（删除分支）**：保留数据路径已在 `0.3.0 -> 0.3.1 -> 0.3.2` 重装中走通（登录态与历史无损恢复）；仍需在图形界面验证 `wizard_remove_data=delete` 路径。
-- [ ] **ext4（64 KB 簇）存储空间体积实测**：确认裁剪后（约 19,927 文件）在 ext4 存储空间上的真实占用。
+### 1. 开发 VM（`fnOS-dev`）最后 2 项交互补齐
+- [ ] **重新打包验证最新修复**：在 WSL2 重新打包含 `de9487f`（`trim.file.convertPath` 直接数组响应修复）与圆角官方图标的新 `.fpk` 并安装到 `fnOS-dev`，验证右键「交给 Cindy」显示真实中文语义路径（如 `存储空间 1/...`）以及飞牛 Dock/标题栏圆角图标观感。
+- [ ] **飞牛 iframe 选文件/目录 & 卸载删除分支实测**：在已登录主界面实测 `pickSharedFile`（目录）与 `pickUserFile({ directory: false })`（单文件）授权后包用户实际读取；在应用中心图形界面实测卸载向导 `wizard_remove_data=delete` 分支（确认清除三个私有目录且不碰共享工作区，测后恢复凭据备份）；顺手测一轮页面内退出后原页重新登录。
 
-### 2. 安全与边界待确认
-- [ ] 真实网关在 GET 和 SSE 请求上是否带 `Origin`；HTTPS（5667）与自定义端口下的行为。
-- [ ] 非管理员账号能否读取应用目录里的 `0600` 文件（管理员可以，见 [docs/fnos-platform-notes.md](docs/fnos-platform-notes.md) `trimacl`）。
-
-### 3. 上游遗留体验项（不魔改 Renderer，留待上游或独立评估）
+### 2. 上游遗留体验项（不魔改 Renderer，留待上游或独立评估）
 - [ ] 左下角账号菜单因上游 `apps/web/shim.js` 写死 `mutationAllowed: false` 而显示「当前开发窗口与另一个 Cindy 实例共用账号数据…」，待上游区分 Web 单账号态与桌面开发版提示。
 - [ ] `scripts/dev-vm/create-vm.sh` 从零建机尚未复验；VM 重启后 SSH 公钥登录失效（低优先级，日常用 `fnos-cli`）。
 
-### 4. P3 · 真机验收与公开发布（最后执行）
-- [ ] **CI 首跑验证**：推送后验证 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml`（含 `ubuntu-24.04-arm` 原生 ARM64 构建、磁盘空间与 Release 产物校验）。
-- [ ] **x86 真机 NAS 验收**：经维护者同意后在真实 x86 NAS 上跑通全部 P1 + P2 验收项，按实测结果更新 [README.md](README.md) 功能可用性清单并发布正式 Release。
+### 3. P3 · 推送验证 CI 与真机发布（最后执行，需维护者同意）
+- [ ] **推送 `main` 并验证 CI / Release 首跑**：经维护者同意后推送并更新 GitHub 仓库简介/Topics；验证 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml`（含 `ubuntu-24.04-arm` 原生 ARM64 构建、磁盘空间与 4 包 `cn`/`global` × `amd64`/`arm64` 校验）。
+- [ ] **x86 真机 NAS 验收与公开发布**：经维护者同意后在真实 x86 NAS 上跑通全部 P1 + P2 验收项，打 tag 发布首个正式 Release。
 
 ## 上游事项（策略：与确认门解耦，被动等待）
 
@@ -42,4 +36,4 @@
 | 多用户（每个飞牛用户一个 Host） | 资源与复杂度翻倍；v1 只给管理员用 |
 | 开机解锁口令（替代应用自管密钥） | v1 优先保证无人值守恢复 |
 | 支持无账号的本地模式 | 依赖上游 Host 支持（[#10601](https://github.com/makecindy/cindy/issues/10601)） |
-| 上架飞牛官方应用中心 | 等版本稳定 |
+| 上架飞牛官方应用中心 | 等首个正式 Release 稳定 |

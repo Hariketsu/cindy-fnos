@@ -145,12 +145,22 @@ Socket 权限采用 POSIX ACL（2026-12-19 实测：`user::rwx`, `group:TrimApiU
 - `/vol1` 权限为 `0000`（`d---------`，`root:root`），应用用户 `cindy`（uid 999）可以沿路径穿越到 `/vol1/@appdata/cindy/profile`，但对 `/vol1` 调用 `open(O_RDONLY | O_DIRECTORY)` 会返回 `EACCES`；改用 Linux `O_PATH | O_NOFOLLOW | O_DIRECTORY`（`0o10000000`）可以正常打开并经 `/proc/self/fd/<fd>` 校验 inode 与向下穿越。
 - 上游 `openMaintenanceDirectory` 从 `/` 逐级用 `O_RDONLY | O_DIRECTORY` 打开所有祖先目录，会因此在登录打开账号数据库时抛出 `EACCES` 并触发 `HOST_DATABASE_UNAVAILABLE`。本地补丁 `patches/0009-linux-maintenance-dir-o-path.patch` 在 Linux 祖先目录段遇到 `EACCES` 时回退到 `O_PATH`（叶子目录仍强制 `O_RDONLY`）。
 
+## Open API、安全隔离、体积与图标（2026-12-20 实测）
+
+- **`trim.file.convertPath` 响应结构（fnOS 1.2.1011 实测）**：通过 `/var/run/trim_open_gateway_apiscope.socket` 调用 `POST /api/v1/trimapp`（Bearer `TRIM_API_TOKEN`），实际返回 `{"code":0,"data":[{"path":"/vol1/...","semanticPath":"存储空间 1/..."}],"msg":""}`，`data` **直接就是结果数组**，没有外层 `status: 0` / `result` 包装（旧文档示例与实机不一致）。`adapter/lib/path-convert.mjs` 已同时兼容直接数组与嵌套对象结构。
+- **HTTPS（5667）与 `Origin` 校验**：fnOS nginx 同时监听 `5666` 与 `5667 ssl http2` 并转发到 `com.trim.app.center.web.sock`；Adapter 在 `GET /events`（SSE）与 `POST /api/*` 上放行合法 HTTP 5666 / HTTPS 5667 `Origin`，拒绝跨站伪造 `Origin`（`403 origin_not_allowed`）。
+- **私有文件 `0600` 隔离**：`/var/apps/cindy/etc/credential.key`、`/var/apps/cindy/var/profile/host-api-token` 与数据库文件均为 `0600 cindy:cindy`，非特权用户（实测 `nobody`）读取返回 `Permission denied`。
+- **安装体积（v0.3.2，裁剪后 `19,930` 个常规文件 + `3,743` 个目录）**：
+  - btrfs 实占：**1.1 GiB**（`1,073,471,044 bytes`）。
+  - 64 KB 簇 ext4 逐文件精确核算：**2.34 GiB**（`2,394.44 MiB` / `2,510,749,696 bytes`），相比未裁剪前的 ~24 GB 缩减约 10 倍。
+- **应用图标规范**：飞牛官方图标规范要求主体为带透明圆角的圆角矩形而非直角满铺方块；Dock 与窗口标题栏不会对直角图标自动裁切。使用上游 `apps/desktop/resources/icon.png`（带透明圆角的 squircle）生成 64×64 与 256×256 RGBA PNG 即可与飞牛系统图标对齐。
+
 ## 尚未验证
 
-- HTTPS（5667）下的行为与安全上下文
+- 真实浏览器经外层网关 HTTPS（5667）与自定义端口端到端访问（已验证 nginx 5667 监听与 Adapter Origin 规则）
 - WebSocket（Cindy 的 Web 端目前只用 HTTP 和 SSE）
-- `pickUserFile` / `authorizeUserFile`
-- 主题/语言事件 `$on('os/theme' | 'os/language')`
+- `pickUserFile` / `authorizeUserFile` 在已登录 iframe 中的真实文件授权读写
+- 主题/语言事件 `$on('os/theme' | 'os/language')` 实时切换
 - 更长时间（10 分钟以上）的 SSE 空闲
-- 卸载：无卸载向导时 `fnos-cli app uninstall` 会保留 `TRIM_PKGVAR`、`TRIM_PKGETC`、`@apphome`、`@appshare`、`@appmeta` 目录（2026-11-15）；含 `wizard/uninstall` 时，图形界面默认 `keep` 保留路径已实测走通（2026-12-19），**`delete` 永久删除路径**尚未在图形界面实测
-- x86 真机上的差异
+- 卸载向导图形界面 `delete` 永久删除路径（默认 `keep` 保留路径已实测走通）
+- x86 真机 NAS 上的差异与 ARM64 实机运行
