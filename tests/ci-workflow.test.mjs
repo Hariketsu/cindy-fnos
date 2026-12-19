@@ -217,15 +217,15 @@ test('release targets the built commit and refuses deleted or moved tags', t => 
   assert.equal(create.env.UPSTREAM_COMMIT, '${{ needs.verify.outputs.upstream_commit }}');
   fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/sh
 case "$1 $2" in
-  'api repos/test/repo/git/matching-refs/tags/v0.3.0') echo "$REFS" ;;
-  'api repos/test/repo/commits/refs/tags/v0.3.0') echo "$COMMIT" ;;
+  'api repos/test/repo/git/matching-refs/tags/'*) echo "$REFS" ;;
+  'api repos/test/repo/commits/refs/tags/'*) echo "$COMMIT" ;;
   'release create') printf '%s\\n' "$@" ;;
   *) exit 2 ;;
 esac
 `, { mode: 0o755 });
-  function invoke(event, refs, commit) {
+  function invoke(event, refs, commit, version = '0.3.0') {
     return run(create.run, dir, {
-      PATH: `${dir}:${process.env.PATH}`, GH_REPO: 'test/repo', VERSION: '0.3.0', REGIONS: 'global', GITHUB_EVENT_NAME: event,
+      PATH: `${dir}:${process.env.PATH}`, GH_REPO: 'test/repo', VERSION: version, REGIONS: 'global', GITHUB_EVENT_NAME: event,
       GITHUB_SHA: 'built', REFS: refs, COMMIT: commit,
       UPSTREAM_VERSION: '1.2.3', UPSTREAM_COMMIT: 'locked',
     });
@@ -241,8 +241,13 @@ esac
   for (const result of [invoke('push', tag, 'built'), invoke('workflow_dispatch', '', '')]) {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /^release\ncreate\nv0\.3\.0\n--target\nbuilt\n/);
+    assert.doesNotMatch(result.stdout, /^--prerelease$/m);
     assert.match(result.stdout, /cindy-0\.3\.0-global-amd64\.fpk\ncindy-0\.3\.0-global-arm64\.fpk\nSHA256SUMS\.txt\n$/);
   }
+  const rc = invoke('push', 'refs/tags/v0.3.0-rc.1', 'built', '0.3.0-rc.1');
+  assert.equal(rc.status, 0, rc.stderr);
+  assert.match(rc.stdout, /^--prerelease$/m);
+  assert.match(rc.stdout, /cindy-0\.3\.0-rc\.1-global-amd64\.fpk\ncindy-0\.3\.0-rc\.1-global-arm64\.fpk\nSHA256SUMS\.txt\n$/);
   const notes = fs.readFileSync(path.join(dir, 'release-notes.md'), 'utf8');
   assert.match(notes, /## 中文/);
   assert.match(notes, /cn \| 中国大陆版/);

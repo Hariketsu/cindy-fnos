@@ -241,5 +241,9 @@ jobs:
               assets+=("cindy-$VERSION-$region-$arch.fpk")
             done
           done
+          release_flags=()
+          if [[ $VERSION == *-* ]]; then
+            release_flags+=(--prerelease)
+          fi
           gh release create "$tag" --target "$GITHUB_SHA" --title "Cindy for fnOS $tag" \
-            --notes-file release-notes.md "${assets[@]}" SHA256SUMS.txt
+            "${release_flags[@]}" --notes-file release-notes.md "${assets[@]}" SHA256SUMS.txt
