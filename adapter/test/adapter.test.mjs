@@ -418,4 +418,45 @@ describe('Host down and endpoint discovery', () => {
       } finally { await second.close(); }
     } finally { await ctx.close(); }
   });
+
+  test('serves /_fnos/path-label and uses pathConverter for /_fnos/handoff', async () => {
+    const calls = [];
+    const pathConverter = {
+      async convertPath(absPath, opts) {
+        calls.push({ absPath, opts });
+        if (absPath === '/vol1/1000/docs/plan.md') return '存储空间 1/docs/plan.md';
+        return null;
+      },
+    };
+    const ctx = await startAdapter({ hostPort: 1, pathConverter });
+    try {
+      const ok = await request(ctx.socketPath, {
+        path: `${PREFIX}/_fnos/path-label?path=${encodeURIComponent('/vol1/1000/docs/plan.md')}&language=zh-CN`,
+      });
+      assert.equal(ok.status, 200);
+      assert.deepEqual(JSON.parse(ok.body), { label: '存储空间 1/docs/plan.md' });
+      assert.deepEqual(calls[0], { absPath: '/vol1/1000/docs/plan.md', opts: { userId: '1000', language: 'zh-CN' } });
+
+      const fallback = await request(ctx.socketPath, {
+        path: `${PREFIX}/_fnos/path-label?path=${encodeURIComponent('/vol1/1000/other.txt')}`,
+      });
+      assert.equal(fallback.status, 200);
+      assert.deepEqual(JSON.parse(fallback.body), { label: '/vol1/1000/other.txt' });
+
+      const bad = await request(ctx.socketPath, { path: `${PREFIX}/_fnos/path-label?path=../etc/passwd` });
+      assert.equal(bad.status, 400);
+
+      const nonAdmin = await request(ctx.socketPath, {
+        path: `${PREFIX}/_fnos/path-label?path=/vol1/1000/docs/plan.md`,
+        headers: { 'x-trim-isadmin': 'false' },
+      });
+      assert.equal(nonAdmin.status, 403);
+
+      const handoff = await request(ctx.socketPath, {
+        path: `${PREFIX}/_fnos/handoff?path=${encodeURIComponent('/vol1/1000/docs/plan.md')}`,
+      });
+      assert.equal(handoff.status, 200);
+      assert.match(handoff.body, /存储空间 1\/docs\/plan\.md/);
+    } finally { await ctx.close(); }
+  });
 });

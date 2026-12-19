@@ -8,6 +8,7 @@ import { readBrandImage } from './brand.mjs';
 import { handoffPage } from './handoff.mjs';
 import { createLogin } from './login.mjs';
 import { FORBIDDEN_PAGE, UNAVAILABLE_PAGE, loginPage } from './pages.mjs';
+import { createPathConverter, formatDisplayPath } from './path-convert.mjs';
 import { createUpstream } from './upstream.mjs';
 
 // Hook for P2: prefix-relative script URLs injected into index.html right after
@@ -191,6 +192,7 @@ export function createAdapter(config) {
   const loginMethods = config.loginMethods?.length ? config.loginMethods : ['wechat'];
   const loginPath = `${prefix}/_fnos/login`;
   const bridgeDir = config.bridgeDir;
+  const pathConverter = config.pathConverter ?? createPathConverter();
   const extraScripts = bridgeDir && fs.existsSync(path.join(bridgeDir, 'fnos-bridge.js'))
     ? [...EXTRA_SCRIPTS, '/_fnos/fnos-bridge.js']
     : EXTRA_SCRIPTS;
@@ -407,8 +409,23 @@ export function createAdapter(config) {
       }
       return;
     }
+    if (pathname === '/_fnos/path-label' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const target = url.searchParams.get('path');
+      const language = url.searchParams.get('language') ?? undefined;
+      if (!target || !target.startsWith('/') || target.startsWith('//')
+          || /[\x00-\x1F\x7F]/.test(target) || /\/\.{1,2}(?:\/|$)/.test(target)) {
+        sendJson(res, 400, { error: 'invalid_path' });
+        return;
+      }
+      const userId = String(req.headers['x-trim-userid']);
+      const semantic = await pathConverter.convertPath(target, { userId, language });
+      sendJson(res, 200, { label: formatDisplayPath(target, semantic) });
+      return;
+    }
     if (pathname === '/_fnos/handoff' && (req.method === 'GET' || req.method === 'HEAD')) {
-      const { status, html } = await handoffPage(prefix, url.searchParams.getAll('path'), config.pathLabelResolver);
+      const userId = String(req.headers['x-trim-userid']);
+      const resolveLabel = config.pathLabelResolver ?? (target => pathConverter.convertPath(target, { userId }));
+      const { status, html } = await handoffPage(prefix, url.searchParams.getAll('path'), resolveLabel);
       sendHtml(res, status, html);
       return;
     }
