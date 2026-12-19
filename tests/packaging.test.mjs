@@ -31,13 +31,60 @@ for (const [arch, platform, login, image] of [
   });
 }
 
+for (const [region, edition] of [['cn', '中国大陆版'], ['global', '国际版']]) {
+  test(`FPK locks the install wizard and fallback region to the ${region} Host tarball`, t => {
+    const file = buildPackage(t, { release: { region } }).unpack();
+    const wizard = JSON.parse(read(file('wizard/install')));
+    const items = wizard.flatMap(step => step.items);
+    const fields = items.filter(item => item.field === 'wizard_region');
+    assert.equal(fields.length, 1);
+    const [field] = fields;
+    assert.equal(field.type, 'radio');
+    assert.equal(field.initValue, region);
+    assert.deepEqual(field.options, [{ label: edition, value: region }]);
+    assert.ok(items.some(item => item.type === 'tips' && item.helpText.includes(edition)));
+    assert.doesNotMatch(JSON.stringify(wizard), /选择 Cindy 版本|@\w+@/);
+
+    // A custom parameter must not change the edition stored for legacy launches.
+    for (const value of [region, undefined, region === 'cn' ? 'global' : 'cn']) {
+      const etc = file(`etc-${value}`);
+      fs.mkdirSync(etc);
+      const result = spawnSync('bash', [file('cmd/install_callback')], {
+        encoding: 'utf8', env: { TRIM_PKGETC: etc, wizard_region: value },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(read(`${etc}/region`).trim(), region);
+    }
+    const existing = region === 'cn' ? 'global' : 'cn';
+    const etc = file('etc-existing');
+    fs.mkdirSync(etc);
+    fs.writeFileSync(`${etc}/region`, existing);
+    const result = spawnSync('bash', [file('cmd/install_callback')], { env: { TRIM_PKGETC: etc, wizard_region: region } });
+    assert.equal(result.status, 0);
+    assert.equal(read(`${etc}/region`), existing);
+  });
+}
+
+for (const empty of ['fpk/wizard/install', 'fpk/cmd/install_callback']) {
+  test(`FPK refuses to ship an unbound region in ${empty}`, t => rejectsPackage(t, { empty }, /@REGION@/));
+}
+
+for (const [reason, options] of [
+  ['missing metadata', { omit: 'cindy-host/release.json' }],
+  ['invalid JSON', { empty: 'cindy-host/release.json' }],
+  ['missing region', { release: {} }],
+  ['a non-string region', { release: { region: ['cn'] } }],
+  ['an unknown region', { release: { region: 'us' } }],
+]) {
+  test(`FPK rejects Host release.json with ${reason}`, t => rejectsPackage(t, options, /release\.json.*region/));
+}
+
 test('cmd/main honors the packaged login region even with a conflicting inherited environment', t => {
-  const file = buildPackage(t, { login: '1' }).unpack();
+  const file = buildPackage(t, { login: '1', release: { region: 'global' } }).unpack();
   fs.mkdirSync(file('var/logs'), { recursive: true });
   fs.mkdirSync(file('var/run'));
   fs.mkdirSync(file('etc'));
   fs.writeFileSync(file('etc/region'), 'cn');
-  fs.writeFileSync(file('app/host/release.json'), JSON.stringify({ region: 'global' }));
   fs.unlinkSync(file('app/host/bin/node'));
   fs.symlinkSync(process.execPath, file('app/host/bin/node'));
   // Only the Host CLI is synthetic. Use the real lifecycle script and release reader.
@@ -97,6 +144,10 @@ for (const [omit, diagnostic] of [
   test(`FPK rejects missing ${omit}`, t => rejectsPackage(t, { omit }, diagnostic));
 }
 
+test('FPK rejects an empty startup probe', t => {
+  rejectsPackage(t, { empty: 'adapter/check-startup.mjs' }, /check-startup\.mjs/);
+});
+
 test('FPK rejects an empty login image', t => {
   rejectsPackage(t, { empty: 'cindy-host/resources/web/assets/hero@2x-hash.png' }, /hero@2x/);
 });
@@ -108,6 +159,33 @@ test('offline FPK without an SDK warns and retains the bridge fallback', t => {
   assert.ok(fs.existsSync(file('app/adapter/bridge/fnos-bridge.js')));
   assert.ok(!fs.existsSync(file('app/adapter/bridge/sdk.js')));
 });
+
+for (const [source, locked, override, expected] of [
+  ['the pinned version', undefined, undefined, '0.1.192'],
+  ['an updated lock', '1.2.3', undefined, '1.2.3'],
+  ['an explicit override', '1.2.3', '1.2.4-rc_1.a-b', '1.2.4-rc_1.a-b'],
+]) {
+  test(`Host build forwards CINDY_HOST_VERSION from ${source}`, t => {
+    const { run, file, write } = sandbox(t);
+    if (locked) write('upstream.lock', read(file('upstream.lock')).replace(/^version=.*$/m, `version=${locked}`));
+    const result = run('build-host', 'amd64', { CINDY_HOST_VERSION: override });
+    assert.equal(result.status, 0, result.stderr);
+    const build = read(file('machine-command')).split('\n').find(line => line.includes('pnpm --filter @cindy/host build'));
+    assert.ok(build.split('pnpm')[0].split(/\s+/).includes(`CINDY_HOST_VERSION=${expected}`), build);
+  });
+}
+
+for (const version of [undefined, '', 'v0.1.192', '1.2', '1.2.3-', '1.2.3+meta', '1.2.3; exit 0', '1.2.3\nwhoami']) {
+  test(`Host rejects ${version === undefined ? 'a malformed lock version' : JSON.stringify(version)} before starting the machine`, t => {
+    const { run, file, write } = sandbox(t);
+    if (version === undefined) write('upstream.lock', read(file('upstream.lock')).replace(/^version=.*$/m, 'version=bad'));
+    const result = run('build-host', 'amd64', { CINDY_HOST_VERSION: version });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /CINDY_HOST_VERSION/);
+    assert.ok(!fs.existsSync(file('machine-started')));
+    assert.ok(!fs.existsSync(file('machine-command')));
+  });
+}
 
 test('Host rejects unknown architecture before starting the machine', t => {
   const { run, file } = sandbox(t);

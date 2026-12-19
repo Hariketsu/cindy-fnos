@@ -50,15 +50,29 @@ function forwardHeaders(req) {
   return out;
 }
 
+// A single authority, without credentials, paths or proxy lists. Let URL validate
+// the address and port, including bracketed IPv6 and explicit default ports.
+const AUTHORITY = /^(?:[\w.-]+|\[[\da-f:.]+\])(?::\d+)?$/i;
+
 /** CSRF guard that replaces the Host's Origin check: Origin must be the NAS itself. */
 function originAllowed(req) {
-  const origin = req.headers.origin;
+  const { origin, host, 'x-forwarded-proto': proto, 'x-forwarded-host': forwarded, 'sec-fetch-site': site } = req.headers;
   if (origin === undefined) return true;
+  if (proto !== 'http' && proto !== 'https') return false;
+  if (site !== undefined && site !== 'same-origin') return false;
+  const scheme = `${proto}://`;
+  if (!host || !AUTHORITY.test(host) || !origin.startsWith(scheme) || !AUTHORITY.test(origin.slice(scheme.length))) return false;
   try {
-    const o = new URL(origin);
-    const h = new URL(`http://${req.headers.host}`);
-    // The gateway sends Host without the port, so only the hostname can be compared.
-    return (o.protocol === 'http:' || o.protocol === 'https:') && o.hostname === h.hostname;
+    const source = new URL(origin);
+    const target = new URL(scheme + host);
+    // fnOS strips the port from Host. Only then allow its conventional gateway
+    // port in addition to the protocol default. URL.port alone loses :80/:443.
+    if (source.origin !== target.origin) {
+      if (/:\d+$/.test(host) || source.hostname !== target.hostname) return false;
+      if (source.port !== (proto === 'https' ? '5667' : '5666')) return false;
+    }
+    // The gateway isn't known to overwrite X-Forwarded-Host. Never let it grant access.
+    return forwarded === undefined || (AUTHORITY.test(forwarded) && new URL(scheme + forwarded).origin === source.origin);
   } catch { return false; }
 }
 

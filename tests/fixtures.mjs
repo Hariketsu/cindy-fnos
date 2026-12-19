@@ -34,7 +34,7 @@ tar -cf "$PWD/cindy.fpk" -C "$3" .
   write('bin/npm', '#!/bin/sh\nexit 1\n', 0o755); // Offline even with a cold cache.
   // Capture the complete machine command, stopping before any VM, container or download.
   write('scripts/lib/build-machine.sh', `cindy_free_gb() { echo 100; }
-cindy_ensure_machine() { :; }
+cindy_ensure_machine() { touch "$ROOT/machine-started"; }
 cindy_run_in_machine() { printf '%s\\n' "$2" > "$ROOT/machine-command"; }
 `);
   function run(script, arch, env = {}) {
@@ -49,10 +49,11 @@ cindy_run_in_machine() { printf '%s\\n' "$2" > "$ROOT/machine-command"; }
   return { file, write, run };
 }
 
-export function buildPackage(t, { arch = 'amd64', login, html = renderer, image = 'png', omit, empty } = {}) {
+export function buildPackage(t, { arch = 'amd64', login, html = renderer, image = 'png', release = { region: 'cn' }, omit, empty } = {}) {
   const { file, write, run } = sandbox(t);
   const web = 'cindy-host/resources/web';
   write('cindy-host/cindy-host', '#!/bin/sh\n');
+  write('cindy-host/release.json', JSON.stringify(release));
   write('cindy-host/bin/node', 'fixture');
   write(`${web}/index.html`, html);
   write(`${web}/shim.js`, 'window.electronAPI = { base: window.__CINDY_BASE__ };');
@@ -61,7 +62,7 @@ export function buildPackage(t, { arch = 'amd64', login, html = renderer, image 
   write(`${web}/assets/index-ABC.css`, 'body { margin: 0 }');
   for (const name of artwork) write(`${web}/assets/${name}-hash.${image}`, `${name} ${image}`);
   if (omit) fs.unlinkSync(file(omit));
-  if (empty) fs.truncateSync(file(empty));
+  if (empty) fs.writeFileSync(file(empty), '');
   fs.mkdirSync(file('build/host'));
   execFileSync('tar', ['-czf', file(`build/host/cindy-host-linux-${arch}.tar.gz`), '-C', file('.'), 'cindy-host']);
   const result = run('build-fpk', arch, { CINDY_FNOS_VERSION: '0.2.1', CINDY_FNOS_ADAPTER_LOGIN: login });

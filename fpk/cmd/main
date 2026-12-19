@@ -39,17 +39,27 @@ fi
 if [ "${REGION}" = global ]; then LOGIN_METHODS="google apple"; else LOGIN_METHODS="wechat"; fi
 
 log() { echo "$(date '+%F %T') $*" >> "${LOG_DIR}/lifecycle.log"; }
-fail() { echo "$1" > "${TRIM_TEMP_LOGFILE}"; log "ERROR: $1"; exit 1; }
+fail() {
+  if [ -n "${TRIM_TEMP_LOGFILE}" ]; then printf '%s\n' "$1" > "${TRIM_TEMP_LOGFILE}"; fi
+  log "ERROR: $1"
+  exit 1
+}
 alive() { [ -s "$1" ] && kill -0 "$(head -n1 "$1" | tr -d '[:space:]')" 2>/dev/null; }
 
 # fnOS has no Secret Service; the Host reads its credential key from this file
 # (patches/0003). Generated once and kept across upgrades in TRIM_PKGETC.
 ensure_key() {
-  if [ ! -s "${KEY_FILE}" ]; then
-    ( umask 077; head -c 32 /dev/urandom | base64 > "${KEY_FILE}" ) || fail "无法生成凭据密钥文件。"
+  if [ ! -e "${KEY_FILE}" ] && [ ! -L "${KEY_FILE}" ]; then
+    # A replacement key cannot decrypt an existing profile's credentials.
+    [ ! -e "${DATA_DIR}/host-api-token" ] || fail "找不到凭据密钥。请从备份恢复原来的 credential.key 后重试。"
+    ( umask 077; set -o pipefail -C; head -c 32 /dev/urandom | base64 > "${KEY_FILE}" ) ||
+      fail "无法创建凭据密钥。请检查应用配置目录的写入权限和剩余空间。"
     log "generated credential key file"
   fi
-  chmod 600 "${KEY_FILE}"
+  [ -f "${KEY_FILE}" ] && [ ! -L "${KEY_FILE}" ] ||
+    fail "凭据密钥文件无效。请从备份恢复原来的 credential.key 后重试。"
+  chmod 600 "${KEY_FILE}" && [ -r "${KEY_FILE}" ] || fail "无法保护或读取凭据密钥。请检查 credential.key 的所有者和权限。"
+  grep -q '[^[:space:]]' "${KEY_FILE}" || fail "凭据密钥为空。请从备份恢复原来的 credential.key 后重试。"
 }
 
 host_env() {
@@ -74,25 +84,62 @@ start_host() {
 }
 
 start_app() {
-  mkdir -p "${DATA_DIR}" "${LOG_DIR}" "${RUN_DIR}" || fail "无法创建应用数据目录。"
+  local started_host=0 started_adapter=0 deadline error probe_dir
+  local adapter_error="Cindy 网关适配器未能监听 app.sock。请检查应用目录权限和 ${LOG_DIR}/adapter.log。"
+  local endpoint_error="Cindy Host 未能及时发布可用的服务端点。请查看 ${LOG_DIR}/host.log 后重试。"
+  mkdir -p "${DATA_DIR}" "${LOG_DIR}" "${RUN_DIR}" || fail "无法创建应用数据目录。请检查存储空间和写入权限。"
   [ -x "${NODE}" ] || fail "应用文件不完整：找不到 Cindy Host 运行时，请重新安装。"
   ensure_key
 
   # A running sign-in has the Host stopped on purpose and restarts it when done.
-  alive "${LOGIN_PID}" || start_host
+  if ! alive "${LOGIN_PID}" && ! alive "${RUN_DIR}/host.pid"; then
+    start_host
+    started_host=1
+  fi
   if ! alive "${RUN_DIR}/adapter.pid"; then
     log "starting adapter"
     CINDY_FNOS_SOCKET="${SOCKET}" CINDY_FNOS_PREFIX=/app/cindy CINDY_FNOS_HOST_DATA_DIR="${DATA_DIR}" \
       CINDY_FNOS_MAIN="${SELF}" CINDY_FNOS_LOGIN_METHODS="${LOGIN_METHODS}" \
       "${NODE}" "${APP}/adapter/server.mjs" >> "${LOG_DIR}/adapter.log" 2>&1 &
     echo $! > "${RUN_DIR}/adapter.pid"
+    started_adapter=1
   fi
 
-  # The adapter answers with a "starting" page until the Host publishes its endpoint,
-  # so only fail here if a process died immediately.
-  sleep 2
-  alive "${RUN_DIR}/host.pid" || alive "${LOGIN_PID}" || fail "Cindy Host 启动失败，请查看日志：${LOG_DIR}/host.log"
-  alive "${RUN_DIR}/adapter.pid" || fail "Cindy 网关适配器启动失败，请查看日志：${LOG_DIR}/adapter.log"
+  # A live process may still be initializing. Probe both listeners, including
+  # after an unclean shutdown that left an old endpoint file or socket behind.
+  deadline=$((SECONDS + 20))
+  while true; do
+    error="${adapter_error}"
+    alive "${RUN_DIR}/adapter.pid" || break
+    if alive "${LOGIN_PID}"; then
+      probe_dir=""
+    elif alive "${RUN_DIR}/host.pid"; then
+      probe_dir="${DATA_DIR}"
+    else
+      error="Cindy Host 启动时意外退出。请查看 ${LOG_DIR}/host.log 后重试。"
+      break
+    fi
+    if [ -S "${SOCKET}" ]; then
+      # Avoid spawning Node repeatedly while waiting for the first publication.
+      if [ -n "${probe_dir}" ] && [ ! -s "${DATA_DIR}/host-endpoint.json" ]; then
+        error="${endpoint_error}"
+      else
+        "${NODE}" "${APP}/adapter/check-startup.mjs" "${SOCKET}" "${probe_dir}"
+        case $? in
+          0) return 0 ;;
+          2) error="${adapter_error}" ;;
+          *) error="${endpoint_error}" ;;
+        esac
+      fi
+    fi
+    [ "${SECONDS}" -lt "${deadline}" ] || break
+    sleep 0.5
+  done
+
+  # Roll back only processes launched by this start, never an existing session.
+  if [ "${started_adapter}" = 1 ]; then stop_pid "${RUN_DIR}/adapter.pid"; fi
+  if [ "${started_host}" = 1 ]; then stop_pid "${RUN_DIR}/host.pid"; fi
+  fail "${error}"
 }
 
 stop_pid() {

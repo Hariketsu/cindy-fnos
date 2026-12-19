@@ -99,6 +99,8 @@ scripts/build-host.sh arm64     # Mac 开发 VM 用；x86 开发 VM / 真机用 
 
 脚本会在 Debian 12 构建机 `cindy-build-<arch>` 中运行（macOS 默认用 OrbStack，Linux/WSL2 默认用 Docker `debian:bookworm` 容器并挂载命名卷持久化缓存；可用 `CINDY_BUILD_BACKEND=orb|docker` 覆盖，或 `CINDY_BUILD_MACHINE` 指定已有机器/容器），安装上游锁定的 Node 和 pnpm，拉取 `upstream.lock` 中的 commit，打上 `patches/` 里的补丁，再依次构建 Renderer 和 Host（只打包 Pi 和 ripgrep），产物输出到 `build/host/cindy-host-linux-<arch>.tar.gz`。
 
+- 升级上游时一起更新 `upstream.lock` 的 `commit` 和 `version`。`version` 写入 Host 的 `release.json`，供界面显示。可用 `CINDY_HOST_VERSION` 覆盖，与飞牛包版本 `CINDY_FNOS_VERSION` 独立。
+- `CINDY_HOST_REGION` 在构建 Host 时指定，默认为 `cn`（中国大陆版），国际版用 `global`。`build-fpk.sh` 从 Host 压缩包的 `release.json` 读取 `region`，缺失或无效会停止打包。
 - 用 Debian 12：飞牛基于 Debian 12（glibc 2.36），而产物里的原生模块是在构建机上编译的。
 - 首次运行时 `pnpm install` 要下载全部 harness，大约 20 分钟。
 - 只安装构建机自己平台的原生包：上游 `pnpm-workspace.yaml` 的 `supportedArchitectures` 会装上 Windows、macOS 和 x64 的可选包（约 2GB），`build-host.sh` 与 `upstream-check.sh` 安装时加 `--os=linux --cpu=<本机架构>`。pnpm 11 在每次 `run`／`exec` 前会按 yaml 检查并重装依赖，两个脚本都设了 `pnpm_config_verify_deps_before_run=false`，否则这些包又会被装回来。Host 产物不包含这些包，不受影响。
@@ -152,10 +154,10 @@ CINDY_FNOS_VERSION=<版本> scripts/build-fpk.sh arm64          # 输出 build/f
 
 F() { .agents/skills/fnos-cli/scripts/fnos-cli --profile dev-vm --allow-insecure-http "$@"; }
 F app install-fpk build/fpk/cindy-<版本>-arm64.fpk --volume-id 2 \
-  --custom-parameters '[{"key":"wizard_region","value":"global"}]' --dry-run --yes   # 先预检，再去掉 --dry-run
+  --custom-parameters '[{"key":"wizard_region","value":"cn"}]' --dry-run --yes   # 先预检，再去掉 --dry-run
 ```
 
-- `--custom-parameters` 代替安装向导里的版本选择（`cn` 或 `global`）。
+- `--custom-parameters` 的 `wizard_region` 填安装包对应的 `cn` 或 `global`。向导只显示包内版本，此参数无法切换版本。
 - 默认使用 Cindy 原版网页登录（`patches/0005`），`CINDY_FNOS_ADAPTER_LOGIN=1` 才启用 Adapter 的命令行登录包装页。
 - 打包时检查首页引用的脚本和链接、`shim.js`、品牌图和 `fnos-bridge.js`。`@trimjs/web-app` 缓存缺失时尝试通过 npm 获取，离线时若 SDK 不可用，打包会告警，原生能力会降级。
 - 升级已安装的应用只能在应用中心「手动安装 → 从电脑上传」，由人在界面上操作（`install-fpk` 不能覆盖安装，见平台笔记）。

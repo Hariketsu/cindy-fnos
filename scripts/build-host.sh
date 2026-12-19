@@ -10,6 +10,7 @@
 #                      assets resolve under that path; the proxy in front must also
 #                      set window.__CINDY_BASE__ for the shim (patches/0004).
 #                      Set to / to build for root serving as upstream.
+# CINDY_HOST_VERSION   Host release version (default: version in upstream.lock).
 # CINDY_HOST_REGION    Cindy edition to package: cn | global (default: cn).
 #                      Passed to both Vite (VITE_CINDY_AUTH_REGION) and
 #                      @cindy/host build (--region) as required by v0.1.192+.
@@ -30,6 +31,12 @@ REPO=$(sed -n 's/^repository=//p' "$ROOT/upstream.lock")
 NODE_VERSION=22.22.3          # upstream .nvmrc
 PNPM_VERSION=11.28.9          # upstream packageManager
 HARNESSES=pi-bin,ripgrep-bin  # see docs/plan.md: only Pi is bundled
+# Match host-package-release.ts before interpolating into the machine command.
+HOST_VERSION=${CINDY_HOST_VERSION-$(sed -n 's/^version=//p' "$ROOT/upstream.lock")}
+if [[ ! $HOST_VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9_.-]+)?$ ]]; then
+  echo "CINDY_HOST_VERSION must be a release version such as 0.1.192 or 0.1.192-rc.1 (check upstream.lock)." >&2
+  exit 1
+fi
 REGION=${CINDY_HOST_REGION:-cn}
 if [[ $REGION != cn && $REGION != global ]]; then
   echo "CINDY_HOST_REGION must be cn or global (got $REGION)" >&2
@@ -94,8 +101,8 @@ node \"\$CLI\" install chromium   # Chromium bundled into the release
 VITE_CINDY_AUTH_REGION=$REGION pnpm --filter desktop exec vite build --config vite.renderer.config.ts ${WEB_BASE:+--base=$WEB_BASE}
 
 rm -rf \$HOME/out && mkdir -p \$HOME/out
-CINDY_HOST_HARNESSES=$HARNESSES pnpm --filter @cindy/host build --output \$HOME/out/cindy-host --region $REGION
+CINDY_HOST_VERSION=$HOST_VERSION CINDY_HOST_HARNESSES=$HARNESSES pnpm --filter @cindy/host build --output \$HOME/out/cindy-host --region $REGION
 node '$ROOT/scripts/prune-host.mjs' \$HOME/out/cindy-host   # see docs/fnos-platform-notes.md
 tar -C \$HOME/out -cf - cindy-host | gzip -1 > '$OUT/cindy-host-linux-$ARCH.tar.gz'
 "
-echo "Built $OUT/cindy-host-linux-$ARCH.tar.gz (upstream $COMMIT, region $REGION)"
+echo "Built $OUT/cindy-host-linux-$ARCH.tar.gz (upstream $COMMIT, version $HOST_VERSION, region $REGION)"

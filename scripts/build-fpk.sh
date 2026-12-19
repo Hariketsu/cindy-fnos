@@ -30,6 +30,7 @@ STAGE=$OUT/cindy
 
 [[ -f $TARBALL ]] || { echo "Missing $TARBALL; run scripts/build-host.sh $ARCH first." >&2; exit 1; }
 [[ -f $ROOT/adapter/server.mjs ]] || { echo "Missing adapter/server.mjs." >&2; exit 1; }
+[[ -s $ROOT/adapter/check-startup.mjs ]] || { echo "Missing or empty adapter/check-startup.mjs." >&2; exit 1; }
 [[ -s $ROOT/bridge/fnos-bridge.js ]] || { echo "Missing or empty bridge/fnos-bridge.js." >&2; exit 1; }
 
 rm -rf "$STAGE" && mkdir -p "$OUT"
@@ -45,6 +46,28 @@ sed -e "s/@VERSION@/$VERSION/" -e "s/@PLATFORM@/$PLATFORM/" "$ROOT/fpk/manifest"
 # Host release (already pruned by build-host.sh) and the adapter, without its tests.
 mkdir -p "$STAGE/app/host" "$STAGE/app/adapter"
 tar -xzf "$TARBALL" -C "$STAGE/app/host" --strip-components=1
+# fnOS keeps wizard_region for CLI installs. The Host locks the edition, so
+# render both the form and the legacy region file from the same release.
+python3 - "$STAGE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+try:
+    release = json.loads((stage / 'app/host/release.json').read_text(encoding='utf-8'))
+    region = release.get('region') if isinstance(release, dict) else None
+except (OSError, ValueError):
+    region = None
+if region not in ('cn', 'global'):
+    sys.exit('Host release.json must specify region cn or global. Rebuild the Host archive.')
+edition = '中国大陆版' if region == 'cn' else '国际版'
+for template in (stage / 'wizard/install', stage / 'cmd/install_callback'):
+    text = template.read_text(encoding='utf-8')
+    if '@REGION@' not in text:
+        sys.exit(f'Missing @REGION@ in {template}')
+    template.write_text(text.replace('@REGION@', region).replace('@EDITION@', edition), encoding='utf-8')
+PY
 python3 "$ROOT/scripts/lib/check-renderer.py" "$STAGE/app/host/resources/web"
 rsync -a --exclude test --exclude '*.test.mjs' "$ROOT/adapter/" "$STAGE/app/adapter/"
 chmod +x "$STAGE/cmd/"* "$STAGE/app/host/cindy-host" "$STAGE/app/host/bin/node"

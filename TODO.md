@@ -12,6 +12,9 @@
 - [x] Adapter（`adapter/`）：网关 Unix Socket → Host；管理员校验、前缀剥离、Origin 自检后丢弃、bearer 注入、白名单、iframe 头、503/403 页、从 `host-endpoint.json` 发现端口；支持 `bridge/` 注入与 `.png`/`.webp` 品牌图；`build-fpk.sh` 默认启用原版网页登录（`CINDY_FNOS_ADAPTER_LOGIN=0`，设 `1` 可回退 Adapter CLI 登录页）
 - [x] 构建脚本与生命周期适配 `v0.1.192`：`scripts/build-host.sh` 支持 `CINDY_HOST_REGION`（默认 `cn`，可选 `global`）并同步传给 Vite 与 `@cindy/host build --region`；`fpk/cmd/main` 优先读取 `release.json` 区域避免 `HOST_REGION_MISMATCH`；`scripts/dev-vm/kvm.sh` 与 `vm-ssh.sh` 支持运行时端口覆盖（`FNOS_VM_PORT`）
 - [x] **离线打包与网页入口回归测试**：`node --test adapter/test/ bridge/test/ tests/`，检查 Host 构建参数、fpk 暂存内容、原版登录默认值、首页全部脚本与链接的前缀及实际响应、桥接注入与请求头边界。模拟 Host 和 fnpack，未验证真实 SDK 授权。
+- [x] Host 构建使用 `upstream.lock` 的版本号，校验 `CINDY_HOST_VERSION` 后传给上游打包命令。已离线验证构建参数，实际 `release.json` 和界面页脚待下次构建验收。
+- [x] 安装向导按 Host `release.json` 显示唯一版本，保留 `wizard_region`。两种区域均已离线验证，应用中心的向导显示待实测。
+- [x] `cmd/main start` 检查凭据密钥、Host 端点和 `app.sock`，失败时通过 `TRIM_TEMP_LOGFILE` 提示原因及处理办法。已用真实 Adapter 和模拟 Host 离线验证，应用中心提示及慢盘启动时间待实测。
 - [x] 产物瘦身：`scripts/prune-host.mjs`（`v0.1.192` 裁剪后仅剩 19,906 文件）
 
 进行中 / 下一步（按顺序）：
@@ -19,7 +22,7 @@
 1. [x] **集成构建并装进 VM**（2026-11-15）：fpk 装进 volume 2，飞牛桌面两个入口都打开原版界面（未登录状态），请求全部留在前缀内，见 [证据](docs/evidence/2026-11-15-p1-integration-install.md)
 2. [x] **网页首次登录**（2026-11-15）：安装向导选择版本（中国大陆版：微信；国际版：Google、Apple）；Adapter 的 `/_fnos/login`（原版风格）运行 `cmd/main host-login <方式>`（停 Host → `cindy-host login --no-open` → 重启 Host），`/connect` 也转到登录页。国际版 Apple 登录成功进入主界面，见 [证据](docs/evidence/2026-11-15-p1-integration-install.md)；中国大陆版微信登录受上游限制失败（见「上游事项」）
 3. [ ] **0.2.0 登录态全链路真机验收（需维护者账号）**：在 KVM `fnOS-dev`（已装好 `cindy 0.2.0` 运行中）用中国大陆版手机号 / 微信完成真实登录，验证流式对话、权限确认、自带 DeepSeek Key 创建自定义供应商与模型拉取、退出后原页重登、在已登录界面点选目录触发飞牛原生 `pickSharedFile` 对话框、以及 ext4（64KB 簇）实测体积
-4. [ ] **P2 其余飞牛原生整合**：右键文件「交给 Cindy」与交接页、卸载向导（询问是否保留数据/凭据）、严格 CSP、安装向导按构建版本提示（不再提供与包区域不匹配的选项）
+4. [ ] **P2 其余飞牛原生整合**：右键文件「交给 Cindy」与交接页、卸载向导（询问是否保留数据/凭据）、严格 CSP
 5. [ ] **P3 真机与发布**：在维护者 x86 真机 NAS 验收；配置 GitHub Actions 发布 x86 + ARM Release
 
 Adapter 集成时要验证 / 加固：
@@ -27,7 +30,7 @@ Adapter 集成时要验证 / 加固：
 - [ ] 在飞牛 iframe 中实际选择单个文件，确认 `pickUserFile({ directory: false })` 授权后包用户能读取文件，取消操作不会申请目录权限；检查带扩展名的目录被 `showOpenResource` 识别为目录。
 - [ ] 真实网关在 GET 和 SSE 请求上是否带 Origin
 - [x] ~~Host 意外退出后端口被他人占用时发送 `X-Cindy-Host-Instance`~~（2026-12-19 核实 `v0.1.192` `server.mjs:221`：发送 `x-cindy-host-instance` 配合 loopback 无 Origin 和 Bearer 会使请求被视作 `isTrustedNativeClient`，不得为普通 Web 请求附加该头，继续由 `CLIENT_DROP` 丢弃）
-- [ ] 同一 NAS 其他端口的页面被视为同源（Origin 只比较主机名）
+- [x] Adapter 按协议、主机和端口校验 Origin。网关省略 Host 端口时仅兼容 HTTP 80/5666 或 HTTPS 443/5667；已离线验证，HTTPS 网关仍待实测。
 
 其他未决：
 
@@ -37,6 +40,7 @@ Adapter 集成时要验证 / 加固：
 - [ ] 非管理员账号能否读取应用目录里的 600 文件（管理员可以，见平台笔记 `trimacl`）
 
 
+- [ ] Web 端误显「与另一个 Cindy 实例共用账号数据」。上游 shim 的 `authListAccounts` 用 `mutationAllowed: false` 限制账号操作，需上游区分 Web 只读和桌面实例冲突。保留限制，暂不在桥接层伪造权限或隐藏提示。
 - [ ] 应用图标：目前是 fnpack 默认图标；Cindy logo 属品牌素材，是否使用待用户决定
 - [ ] 后端开放 API `trim.system.getPlatformConfig` 返回 403（不阻塞，前端接口可用）
 - [ ] 重启后 SSH 公钥登录失效（优先级低，主要用 fnos-cli）
@@ -44,7 +48,7 @@ Adapter 集成时要验证 / 加固：
 
 ## 下一阶段
 
-- P2 飞牛原生整合：fnos-bridge（目录选择器、主题/语言、打开产物、标题、路径语义化）、右键交给 Cindy、卸载向导、可读错误、严格 CSP
+- P2 飞牛原生整合：fnos-bridge（目录选择器、主题/语言、打开产物、标题、路径语义化）、右键交给 Cindy、卸载向导、严格 CSP
 - P3 x86 真机验收（用户的 NAS）、CI 发布（x86 + ARM）
 
 ## 上游事项
