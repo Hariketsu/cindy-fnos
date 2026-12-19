@@ -28,6 +28,10 @@ source "$ROOT/scripts/lib/build-machine.sh"
 MACHINE=${CINDY_BUILD_MACHINE:-cindy-build-$ARCH}
 COMMIT=$(sed -n 's/^commit=//p' "$ROOT/upstream.lock")
 REPO=$(sed -n 's/^repository=//p' "$ROOT/upstream.lock")
+if [[ $REPO != https://github.com/makecindy/cindy.git || ! $COMMIT =~ ^[0-9a-f]{40}$ ]]; then
+  echo "upstream.lock must specify repository=https://github.com/makecindy/cindy.git and a full 40-char commit SHA." >&2
+  exit 1
+fi
 NODE_VERSION=22.22.3          # upstream .nvmrc
 PNPM_VERSION=11.28.9          # upstream packageManager
 HARNESSES=pi-bin,ripgrep-bin  # see docs/plan.md: only Pi is bundled
@@ -87,8 +91,8 @@ if [[ ! -d \$HOME/cindy/.git ]]; then
 fi
 cd \$HOME/cindy
 git fetch -q origin $COMMIT
-git checkout -q --force $COMMIT
-git clean -qfd apps/host/scripts
+git checkout -q --force '$COMMIT'
+git clean -qfd
 for p in '$ROOT'/patches/*.patch; do [[ -e \$p ]] && git apply --index \"\$p\"; done
 git lfs pull --include='apps/desktop/native/sqlite-vec/linux-*'
 

@@ -102,14 +102,22 @@ done
 # Package fnos-bridge and @trimjs/web-app (fetched on demand because upstream
 # declares no license and is not vendored in git).
 SDK_VERSION=0.6.0
+SDK_SHA256=1892689bff4725cc7ad5b2cf2a6a06c408a37b40cd6d5e7ff9e696f74cc27514
 SDK_CACHE="$ROOT/build/cache/trimjs-web-app-${SDK_VERSION}.js"
 mkdir -p "$STAGE/app/adapter/bridge"
 cp "$ROOT/bridge/fnos-bridge.js" "$STAGE/app/adapter/bridge/fnos-bridge.js"
 if [[ ! -f "$SDK_CACHE" ]] && command -v npm >/dev/null 2>&1; then
   mkdir -p "$ROOT/build/cache"
   tmp_sdk=$(mktemp -d)
-  if ( cd "$tmp_sdk" && npm pack "@trimjs/web-app@$SDK_VERSION" --silent >/dev/null && tar -xzf trimjs-web-app-*.tgz ); then
-    cp "$tmp_sdk/package/dist/index.js" "$SDK_CACHE"
+  if ( cd "$tmp_sdk" && npm pack --ignore-scripts "@trimjs/web-app@$SDK_VERSION" --silent >/dev/null && tar -xzf trimjs-web-app-*.tgz ); then
+    if printf '%s  %s\n' "$SDK_SHA256" "$tmp_sdk/package/dist/index.js" | sha256sum -c - >/dev/null 2>&1 || \
+       printf '%s  %s\n' "$SDK_SHA256" "$tmp_sdk/package/dist/index.js" | shasum -a 256 -c - >/dev/null 2>&1; then
+      cp "$tmp_sdk/package/dist/index.js" "$SDK_CACHE"
+    else
+      echo "SHA-256 mismatch for @trimjs/web-app@$SDK_VERSION dist/index.js." >&2
+      rm -rf "$tmp_sdk"
+      exit 1
+    fi
   fi
   rm -rf "$tmp_sdk"
 fi
