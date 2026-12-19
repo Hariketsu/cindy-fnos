@@ -56,8 +56,8 @@ test('workflows parse, limit triggers and grant write access only to the release
   const { version, region, publish_release } = release.on.workflow_dispatch.inputs;
   assert.equal(version.type, 'string');
   assert.equal(version.required, false);
-  assert.deepEqual(region.options, ['cn', 'global']);
-  assert.equal(region.default, 'cn');
+  assert.deepEqual(region.options, ['all', 'cn', 'global']);
+  assert.equal(region.default, 'all');
   assert.equal(publish_release.type, 'boolean');
   assert.equal(publish_release.default, false);
   for (const workflow of [ci, release]) {
@@ -89,6 +89,8 @@ test('CI and release verify every local test directory and script on the Host No
     assert.match(lint, /for script in .*; do\s+bash -n "\$script"\s+done/);
     assert.match(lint, /^python3 -m py_compile scripts\/lib\/check-renderer\.py$/m);
   }
+  const legal = ci.jobs['test-and-lint'].steps.find(s => s.name === 'Check legal files');
+  assert.equal(legal.run, 'test -s LICENSE && test -s NOTICE && test -s THIRD_PARTY_NOTICES.md');
 });
 
 test('patch notes must be nonempty and precede the diff', t => {
@@ -117,11 +119,12 @@ test('release derives package versions from dispatch or tag and rejects unsafe m
   const output = path.join(dir, 'outputs');
   const metadata = verify.steps.find(s => s.id === 'metadata');
   assert.equal(metadata.env.VERSION, '${{ inputs.version }}');
-  assert.equal(release.env.CINDY_HOST_REGION, "${{ inputs.region || 'cn' }}");
-  function resolve(version, refType, refName, region = 'cn') {
+  assert.equal(release.env, undefined);
+  function resolve(version, refType, refName, requestedRegion = '', event = 'workflow_dispatch') {
     fs.writeFileSync(output, '');
     return run(metadata.run, root, {
-      VERSION: version, GITHUB_REF_TYPE: refType, GITHUB_REF_NAME: refName, CINDY_HOST_REGION: region, GITHUB_OUTPUT: output,
+      VERSION: version, GITHUB_REF_TYPE: refType, GITHUB_REF_NAME: refName,
+      REQUESTED_REGION: requestedRegion, GITHUB_EVENT_NAME: event, GITHUB_OUTPUT: output,
     });
   }
   for (const [version, type, ref, expected] of [
@@ -131,11 +134,20 @@ test('release derives package versions from dispatch or tag and rejects unsafe m
     assert.equal(result.status, 0, result.stderr);
     const lock = read('upstream.lock');
     const values = fs.readFileSync(output, 'utf8').trim().split('\n');
-    assert.deepEqual(values, [`version=${expected}`, ...lock.match(/^(version|commit)=.+$/gm).map(line => `upstream_${line}`)]);
+    assert.deepEqual(values, [`version=${expected}`, ...lock.match(/^(version|commit)=.+$/gm).map(line => `upstream_${line}`), 'regions=global', 'region_mode=global']);
   }
   for (const version of ['../1.0.0', '1.2', '1.0.0\nversion=2', '1.2.3; exit 0']) {
     assert.equal(resolve(version, 'branch', 'main').status, 1);
   }
+  assert.equal(resolve('', 'tag', 'v0.3.0', '', 'push').status, 0);
+  assert.match(fs.readFileSync(output, 'utf8'), /regions=cn global\nregion_mode=all/);
+  assert.equal(resolve('', 'branch', 'main', 'all').status, 0);
+  assert.match(fs.readFileSync(output, 'utf8'), /regions=cn global\nregion_mode=all/);
+  assert.equal(resolve('', 'branch', 'main', 'cn').status, 0);
+  assert.match(fs.readFileSync(output, 'utf8'), /regions=cn\nregion_mode=cn/);
+  assert.equal(resolve('', 'branch', 'main', 'global').status, 0);
+  assert.match(fs.readFileSync(output, 'utf8'), /regions=global\nregion_mode=global/);
+  for (const region of ['', 'us', 'cn global']) assert.equal(resolve('1.2.3', 'branch', 'main', region).status, region === '' ? 0 : 1);
   assert.equal(resolve('', 'tag', 'vbad').status, 1);
   assert.equal(resolve('1.2.3', 'branch', 'main', 'unknown').status, 1);
 });
@@ -149,31 +161,53 @@ test('native build matrix forwards the validated version, architecture and editi
   assert.equal(build.env.CINDY_BUILD_BACKEND, 'docker');
   assert.equal(build.env.CINDY_FNOS_VERSION, '${{ needs.verify.outputs.version }}');
   assert.equal(verify.outputs.version, '${{ steps.metadata.outputs.version }}');
+  assert.equal(build.env.REGIONS, '${{ needs.verify.outputs.regions }}');
+  assert.equal(verify.outputs.regions, '${{ steps.metadata.outputs.regions }}');
+  assert.equal(verify.outputs.region_mode, '${{ steps.metadata.outputs.region_mode }}');
   assert.ok(step(build, 'dpkg --print-architecture').run.includes('!= "$ARCH"'));
   assert.ok(step(build, 'npm pack').run.includes('@trimjs/web-app@0.6.0'));
-  assert.equal(step(build, './scripts/build-host.sh').run, './scripts/build-host.sh "$ARCH"');
-  assert.equal(step(build, './scripts/build-fpk.sh').run, './scripts/build-fpk.sh "$ARCH"');
+  const editions = build.steps.find(s => s.name === 'Build both requested Cindy editions').run;
+  assert.match(editions, /for region in \$REGIONS; do/);
+  assert.match(editions, /CINDY_HOST_REGION="\$region" \.\/scripts\/build-host\.sh "\$ARCH"/);
+  assert.match(editions, /\.\/scripts\/build-fpk\.sh "\$ARCH"/);
+  assert.match(editions, /cindy-\$CINDY_FNOS_VERSION-\$region-\$ARCH\.fpk/);
   const upload = action(build, 'upload-artifact');
   assert.equal(upload.uses, 'actions/upload-artifact@v4');
-  assert.match(upload.with.path, /\.fpk\n.*\.fpk\.sha256/);
+  assert.match(upload.with.path, /cindy-\$\{\{ env\.CINDY_FNOS_VERSION \}\}-\*-\$\{\{ matrix\.arch \}\}\.fpk/);
+  assert.match(upload.with.path, /cindy-\$\{\{ env\.CINDY_FNOS_VERSION \}\}-\*-\$\{\{ matrix\.arch \}\}\.fpk\.sha256/);
   assert.equal(action(publish, 'download-artifact').with['merge-multiple'], true);
 });
 
-test('release requires intact packages for both architectures and publishes portable checksums', t => {
+test('release requires all selected packages and combines deterministic checksums', t => {
   const dir = temporaryDirectory(t);
-  const checksum = step(build, 'sha256sum');
-  assert.equal(checksum['working-directory'], 'build/fpk');
-  const combine = () => run(step(publish, 'sha256sum').run, dir, { VERSION: '0.3.0' });
-  for (const arch of ['amd64', 'arm64']) {
-    fs.writeFileSync(path.join(dir, `cindy-0.3.0-${arch}.fpk`), arch);
-    const result = run(checksum.run, dir, { ARCH: arch, CINDY_FNOS_VERSION: '0.3.0' });
-    assert.equal(result.status, 0, result.stderr);
-    if (arch === 'amd64') assert.notEqual(combine().status, 0);
+  const combine = step(publish, 'sha256sum').run;
+  fs.writeFileSync(path.join(dir, 'gh'), `#!/bin/sh
+case "$1 $2" in
+  'api repos/test/repo/git/matching-refs/tags/v0.3.0') ;;
+  'release create') exit 0 ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o755 });
+  const packages = ['cn-amd64', 'cn-arm64', 'global-amd64', 'global-arm64'];
+  for (const name of packages) {
+    const packageName = `cindy-0.3.0-${name}.fpk`;
+    fs.writeFileSync(path.join(dir, packageName), name);
+    fs.writeFileSync(path.join(dir, `${packageName}.sha256`), execFileSync('sha256sum', [packageName], { cwd: dir, encoding: 'utf8' }));
   }
-  assert.equal(combine().status, 0);
+  const result = run(combine, dir, {
+    PATH: `${dir}:${process.env.PATH}`, VERSION: '0.3.0', REGIONS: 'cn global',
+    GH_REPO: 'test/repo', GITHUB_SHA: 'built', GITHUB_EVENT_NAME: 'workflow_dispatch',
+    UPSTREAM_VERSION: '1.2.3', UPSTREAM_COMMIT: 'locked',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'SHA256SUMS.txt'), 'utf8').split('\n').filter(Boolean).map(line => line.split('  ')[1]), packages.map(name => `cindy-0.3.0-${name}.fpk`));
   execFileSync('sha256sum', ['-c', 'SHA256SUMS.txt'], { cwd: dir });
-  fs.appendFileSync(path.join(dir, 'cindy-0.3.0-arm64.fpk'), 'corrupt');
-  assert.notEqual(combine().status, 0);
+  fs.appendFileSync(path.join(dir, 'cindy-0.3.0-global-arm64.fpk'), 'corrupt');
+  assert.notEqual(run(combine, dir, {
+    PATH: `${dir}:${process.env.PATH}`, VERSION: '0.3.0', REGIONS: 'cn global',
+    GH_REPO: 'test/repo', GITHUB_SHA: 'built', GITHUB_EVENT_NAME: 'workflow_dispatch',
+    UPSTREAM_VERSION: '1.2.3', UPSTREAM_COMMIT: 'locked',
+  }).status, 0);
 });
 
 test('release targets the built commit and refuses deleted or moved tags', t => {
@@ -191,18 +225,28 @@ esac
 `, { mode: 0o755 });
   function invoke(event, refs, commit) {
     return run(create.run, dir, {
-      PATH: `${dir}:${process.env.PATH}`, GH_REPO: 'test/repo', VERSION: '0.3.0', GITHUB_EVENT_NAME: event,
-      GITHUB_SHA: 'built', REFS: refs, COMMIT: commit, CINDY_HOST_REGION: 'global',
+      PATH: `${dir}:${process.env.PATH}`, GH_REPO: 'test/repo', VERSION: '0.3.0', REGIONS: 'global', GITHUB_EVENT_NAME: event,
+      GITHUB_SHA: 'built', REFS: refs, COMMIT: commit,
       UPSTREAM_VERSION: '1.2.3', UPSTREAM_COMMIT: 'locked',
     });
   }
   const tag = 'refs/tags/v0.3.0';
+  for (const arch of ['amd64', 'arm64']) {
+    const packageName = `cindy-0.3.0-global-${arch}.fpk`;
+    fs.writeFileSync(path.join(dir, packageName), arch);
+    fs.writeFileSync(path.join(dir, `${packageName}.sha256`), execFileSync('sha256sum', [packageName], { cwd: dir, encoding: 'utf8' }));
+  }
   assert.equal(invoke('push', `${tag}-beta`, 'built').status, 1);
   assert.equal(invoke('workflow_dispatch', tag, 'other').status, 1);
   for (const result of [invoke('push', tag, 'built'), invoke('workflow_dispatch', '', '')]) {
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /^release\ncreate\nv0\.3\.0\n--target\nbuilt\n/);
-    assert.match(result.stdout, /global edition[\s\S]*v1\.2\.3.*commit\/locked/);
-    assert.match(result.stdout, /cindy-0\.3\.0-amd64\.fpk\ncindy-0\.3\.0-arm64\.fpk\nSHA256SUMS\.txt\n$/);
+    assert.match(result.stdout, /cindy-0\.3\.0-global-amd64\.fpk\ncindy-0\.3\.0-global-arm64\.fpk\nSHA256SUMS\.txt\n$/);
   }
+  const notes = fs.readFileSync(path.join(dir, 'release-notes.md'), 'utf8');
+  assert.match(notes, /## 中文/);
+  assert.match(notes, /cn \| 中国大陆版/);
+  assert.match(notes, /global \| 国际版/);
+  assert.match(notes, /https:\/\/github\.com\/makecindy\/cindy\/commit\/locked/);
+  assert.match(notes, /sha256sum -c SHA256SUMS\.txt/);
 });

@@ -1,0 +1,63 @@
+name: 缺陷报告
+description: 报告 Cindy for fnOS 的可复现问题
+title: "[缺陷] "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。请先确认问题发生在 Cindy for fnOS 的 `.fpk` 包中，并尽量提供完整的复现信息。
+  - type: input
+    id: fnos-version
+    attributes:
+      label: fnOS 版本
+      description: 请填写飞牛 NAS 的 fnOS 版本号。
+      placeholder: 1.2.0401
+    validations:
+      required: true
+  - type: dropdown
+    id: cpu-arch
+    attributes:
+      label: CPU 架构
+      options:
+        - amd64（x86_64）
+        - arm64（ARM）
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: package
+    attributes:
+      label: 包文件名、版本与版本区域
+      description: 请填写完整的 .fpk 文件名，例如 cindy-0.3.0-cn-amd64.fpk，并说明是 cn 中国大陆版还是 global 国际版。
+      placeholder: cindy-0.3.0-cn-amd64.fpk，cn 中国大陆版
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 问题描述
+      description: 发生了什么，期望结果是什么？
+      placeholder: 请清楚描述问题和期望行为。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 请按顺序列出从打开应用到出现问题的操作。
+      placeholder: |
+        1. 
+        2. 
+        3. 
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志与截图
+      description: 请粘贴相关日志，并移除密码、Token、内网地址等敏感信息。可以拖入截图。
+      render: text
+    validations:
+      required: false

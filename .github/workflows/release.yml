@@ -10,10 +10,10 @@ name: Release
         type: string
         required: false
       region:
-        description: Cindy edition
+        description: Cindy edition to build
         type: choice
-        options: [cn, global]
-        default: cn
+        options: [all, cn, global]
+        default: all
       publish_release:
         description: Publish a GitHub Release for this build
         type: boolean
@@ -21,9 +21,6 @@ name: Release
 
 permissions:
   contents: read
-
-env:
-  CINDY_HOST_REGION: ${{ inputs.region || 'cn' }}
 
 jobs:
   verify:
@@ -33,14 +30,17 @@ jobs:
       version: ${{ steps.metadata.outputs.version }}
       upstream_version: ${{ steps.metadata.outputs.upstream_version }}
       upstream_commit: ${{ steps.metadata.outputs.upstream_commit }}
+      regions: ${{ steps.metadata.outputs.regions }}
+      region_mode: ${{ steps.metadata.outputs.region_mode }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - id: metadata
-        name: Validate release metadata
+        name: Validate release metadata and regions
         env:
           VERSION: ${{ inputs.version }}
+          REQUESTED_REGION: ${{ inputs.region }}
         run: |
           if [[ -z $VERSION ]]; then
             if [[ $GITHUB_REF_TYPE == tag ]]; then
@@ -53,10 +53,24 @@ jobs:
             echo '::error::Expected a package version such as 0.3.0 or 0.3.0-rc.1'
             exit 1
           fi
-          if [[ $CINDY_HOST_REGION != cn && $CINDY_HOST_REGION != global ]]; then
-            echo '::error::Expected region cn or global'
-            exit 1
+          requested=${REQUESTED_REGION:-all}
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            requested=all
           fi
+          case "$requested" in
+            all)
+              regions='cn global'
+              region_mode=all
+              ;;
+            cn|global)
+              regions=$requested
+              region_mode=$requested
+              ;;
+            *)
+              echo '::error::Expected region all, cn, or global'
+              exit 1
+              ;;
+          esac
           upstream_version=$(sed -n 's/^version=//p' upstream.lock)
           upstream_commit=$(sed -n 's/^commit=//p' upstream.lock)
           if [[ ! $upstream_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9_.-]+)?$ || ! $upstream_commit =~ ^[0-9a-f]{40}$ ]]; then
@@ -66,6 +80,8 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "upstream_version=$upstream_version" >> "$GITHUB_OUTPUT"
           echo "upstream_commit=$upstream_commit" >> "$GITHUB_OUTPUT"
+          echo "regions=$regions" >> "$GITHUB_OUTPUT"
+          echo "region_mode=$region_mode" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@v6
         with:
           node-version: '22.22.3'
@@ -91,6 +107,7 @@ jobs:
     timeout-minutes: 90
     env:
       ARCH: ${{ matrix.arch }}
+      REGIONS: ${{ needs.verify.outputs.regions }}
       CINDY_BUILD_BACKEND: docker
       CINDY_FNOS_VERSION: ${{ needs.verify.outputs.version }}
     steps:
@@ -119,22 +136,21 @@ jobs:
           sdk=build/cache/trimjs-web-app-0.6.0.js
           tar -xOzf "$RUNNER_TEMP/$archive" package/dist/index.js > "$sdk"
           test -s "$sdk"
-      - name: Build Cindy Host
-        run: ./scripts/build-host.sh "$ARCH"
-      - name: Build fnOS package
-        run: ./scripts/build-fpk.sh "$ARCH"
-      - name: Checksum package
-        working-directory: build/fpk
+      - name: Build both requested Cindy editions
         run: |
-          package="cindy-$CINDY_FNOS_VERSION-$ARCH.fpk"
-          test -s "$package"
-          sha256sum "$package" > "$package.sha256"
+          for region in $REGIONS; do
+            CINDY_HOST_REGION="$region" ./scripts/build-host.sh "$ARCH"
+            ./scripts/build-fpk.sh "$ARCH"
+            package="cindy-$CINDY_FNOS_VERSION-$region-$ARCH.fpk"
+            test -s "build/fpk/$package"
+            ( cd build/fpk && sha256sum "$package" > "$package.sha256" )
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: cindy-${{ matrix.arch }}
           path: |
-            build/fpk/cindy-${{ env.CINDY_FNOS_VERSION }}-${{ matrix.arch }}.fpk
-            build/fpk/cindy-${{ env.CINDY_FNOS_VERSION }}-${{ matrix.arch }}.fpk.sha256
+            build/fpk/cindy-${{ env.CINDY_FNOS_VERSION }}-*-${{ matrix.arch }}.fpk
+            build/fpk/cindy-${{ env.CINDY_FNOS_VERSION }}-*-${{ matrix.arch }}.fpk.sha256
           if-no-files-found: error
           compression-level: 0
 
@@ -147,17 +163,29 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.verify.outputs.version }}
+      REGIONS: ${{ needs.verify.outputs.regions }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: cindy-*
           merge-multiple: true
-      - name: Verify both packages and combine checksums
+      - name: Verify packages and combine checksums
         run: |
-          amd64="cindy-$VERSION-amd64.fpk"
-          arm64="cindy-$VERSION-arm64.fpk"
-          sha256sum "$amd64" "$arm64" > SHA256SUMS.txt
-          cat "$amd64.sha256" "$arm64.sha256" | cmp - SHA256SUMS.txt
+          : > SHA256SUMS.txt
+          for region in cn global; do
+            if [[ " $REGIONS " != *" $region "* ]]; then
+              continue
+            fi
+            for arch in amd64 arm64; do
+              package="cindy-$VERSION-$region-$arch.fpk"
+              test -s "$package"
+              test -s "$package.sha256"
+              expected=$(sha256sum "$package")
+              printf '%s\n' "$expected" | cmp - "$package.sha256"
+              printf '%s\n' "$expected" >> SHA256SUMS.txt
+            done
+          done
+          sha256sum -c SHA256SUMS.txt
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -178,10 +206,40 @@ jobs:
             echo '::error::The pushed tag no longer exists'
             exit 1
           fi
+          cat > release-notes.md <<EOF
+          # Cindy for fnOS $tag
+
+          ## 中文
+
+          本版本基于上游 Cindy v$UPSTREAM_VERSION，固定提交为 [$UPSTREAM_COMMIT](https://github.com/makecindy/cindy/commit/$UPSTREAM_COMMIT)。
+
+          | 版本 | 含义 |
+          | --- | --- |
+          | cn | 中国大陆版 |
+          | global | 国际版 |
+          | amd64 | x86_64 |
+          | arm64 | ARM |
+
+          中国大陆版和国际版使用独立的账号体系。每个 `.fpk` 安装包在构建时锁定对应版本，安装后不能切换版本。下载与你的 NAS CPU 架构和账号区域相符的包，在飞牛应用中心选择「手动安装」。
+
+          下载后可使用以下命令校验文件完整性：
+
+          \`\`\`sh
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+
+          ## English
+
+          This release packages the pinned upstream Cindy commit above. Choose the package matching your NAS architecture and account region, then verify it with `sha256sum -c SHA256SUMS.txt`.
+          EOF
+          assets=()
+          for region in cn global; do
+            if [[ " $REGIONS " != *" $region "* ]]; then
+              continue
+            fi
+            for arch in amd64 arm64; do
+              assets+=("cindy-$VERSION-$region-$arch.fpk")
+            done
+          done
           gh release create "$tag" --target "$GITHUB_SHA" --title "Cindy for fnOS $tag" \
-            --notes "Cindy for fnOS $tag · $CINDY_HOST_REGION edition · amd64 and arm64
-
-          Upstream [Cindy v$UPSTREAM_VERSION](https://github.com/makecindy/cindy/commit/$UPSTREAM_COMMIT) ($UPSTREAM_COMMIT), pinned in upstream.lock.
-
-          Download the .fpk for your NAS architecture and verify it against SHA256SUMS.txt." \
-            "cindy-$VERSION-amd64.fpk" "cindy-$VERSION-arm64.fpk" SHA256SUMS.txt
+            --notes-file release-notes.md "${assets[@]}" SHA256SUMS.txt

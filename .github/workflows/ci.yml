@@ -27,6 +27,8 @@ jobs:
       # Node 22 treats directory arguments to node --test as module paths.
       - name: Run offline tests
         run: node --test 'adapter/test/**/*.test.mjs' 'bridge/test/**/*.test.mjs' 'tests/**/*.test.mjs'
+      - name: Check legal files
+        run: test -s LICENSE && test -s NOTICE && test -s THIRD_PARTY_NOTICES.md
       - name: Check scripts
         run: |
           for script in scripts/*.sh scripts/lib/*.sh scripts/dev-vm/*.sh scripts/fnpack fpk/cmd/* tests/*.sh tools/fnos-probe/*.sh; do

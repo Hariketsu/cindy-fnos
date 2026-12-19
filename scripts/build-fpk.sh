@@ -3,7 +3,7 @@
 #
 # Usage: scripts/build-fpk.sh [arm64|amd64]   (default: arm64)
 # Input:  build/host/cindy-host-linux-<arch>.tar.gz   (scripts/build-host.sh)
-# Output: build/fpk/cindy-<version>-<arch>.fpk
+# Output: build/fpk/cindy-<version>-<region>-<arch>.fpk
 #
 # CINDY_FNOS_VERSION        package version (default 0.1.0)
 # CINDY_FNOS_ADAPTER_LOGIN  set to 1 to fall back to the adapter's CLI sign-in
@@ -48,7 +48,7 @@ mkdir -p "$STAGE/app/host" "$STAGE/app/adapter"
 tar -xzf "$TARBALL" -C "$STAGE/app/host" --strip-components=1
 # fnOS keeps wizard_region for CLI installs. The Host locks the edition, so
 # render both the form and the legacy region file from the same release.
-python3 - "$STAGE" <<'PY'
+REGION=$(python3 - "$STAGE" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -67,7 +67,13 @@ for template in (stage / 'wizard/install', stage / 'cmd/install_callback'):
     if '@REGION@' not in text:
         sys.exit(f'Missing @REGION@ in {template}')
     template.write_text(text.replace('@REGION@', region).replace('@EDITION@', edition), encoding='utf-8')
+print(region)
 PY
+)
+case "$REGION" in
+  cn|global) ;;
+  *) echo "Host release.json produced an invalid region: $REGION" >&2; exit 1 ;;
+esac
 python3 "$ROOT/scripts/lib/check-renderer.py" "$STAGE/app/host/resources/web"
 rsync -a --exclude test --exclude '*.test.mjs' "$ROOT/adapter/" "$STAGE/app/adapter/"
 chmod +x "$STAGE/cmd/"* "$STAGE/app/host/cindy-host" "$STAGE/app/host/bin/node"
@@ -83,6 +89,14 @@ for name in hero@2x wordmark@2x wordmark-dark@2x slogan@2x slogan-dark@2x; do
   [[ -f $src && -s $src ]] || { echo "Missing or empty renderer asset $name in the Host release." >&2; exit 1; }
   ext="${src##*.}"
   cp "$src" "$STAGE/app/adapter/brand/$name.$ext"
+done
+
+# Legal and attribution files are part of every installable package. Keep this fail-closed
+# so a release cannot silently omit the notices required by the upstream license.
+mkdir -p "$STAGE/app/legal"
+for legal in LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+  [[ -s "$ROOT/$legal" ]] || { echo "Missing or empty $ROOT/$legal." >&2; exit 1; }
+  cp "$ROOT/$legal" "$STAGE/app/legal/$legal"
 done
 
 # Package fnos-bridge and @trimjs/web-app (fetched on demand because upstream
@@ -106,6 +120,6 @@ else
 fi
 
 ( cd "$OUT" && "$ROOT/scripts/fnpack" build --directory "$STAGE" )
-mv "$STAGE"/*.fpk "$OUT/cindy-$VERSION-$ARCH.fpk" 2>/dev/null || mv "$OUT"/cindy.fpk "$OUT/cindy-$VERSION-$ARCH.fpk"
+mv "$STAGE"/*.fpk "$OUT/cindy-$VERSION-$REGION-$ARCH.fpk" 2>/dev/null || mv "$OUT"/cindy.fpk "$OUT/cindy-$VERSION-$REGION-$ARCH.fpk"
 rm -rf "$STAGE"
-ls -la "$OUT/cindy-$VERSION-$ARCH.fpk"
+ls -la "$OUT/cindy-$VERSION-$REGION-$ARCH.fpk"

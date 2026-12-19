@@ -21,7 +21,7 @@ export function sandbox(t) {
     fs.mkdirSync(path.dirname(file(name)), { recursive: true });
     fs.writeFileSync(file(name), body, { mode });
   }
-  for (const name of ['scripts', 'upstream.lock', 'fpk', 'adapter', 'bridge']) {
+  for (const name of ['scripts', 'upstream.lock', 'fpk', 'adapter', 'bridge', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) {
     fs.cpSync(path.join(repo, name), file(name), { recursive: true });
   }
   // Capture the exact staged tree at the fnpack boundary without downloading tools.
@@ -66,7 +66,8 @@ export function buildPackage(t, { arch = 'amd64', login, html = renderer, image 
   fs.mkdirSync(file('build/host'));
   execFileSync('tar', ['-czf', file(`build/host/cindy-host-linux-${arch}.tar.gz`), '-C', file('.'), 'cindy-host']);
   const result = run('build-fpk', arch, { CINDY_FNOS_VERSION: '0.2.1', CINDY_FNOS_ADAPTER_LOGIN: login });
-  const output = file(`build/fpk/cindy-0.2.1-${arch}.fpk`);
+  const region = release.region ?? 'cn';
+  const output = file(`build/fpk/cindy-0.2.1-${region}-${arch}.fpk`);
   return {
     ...result, output,
     unpack() {

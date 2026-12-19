@@ -1,7 +1,7 @@
 appname=cindy
 version=@VERSION@
 display_name=Cindy
-desc=Cindy AI Agent for fnOS: the official Cindy interface and agent runtime, running on your NAS. Unofficial community port.
+desc=在飞牛 NAS（fnOS）上原生运行 Cindy AI Agent（非官方社区移植）
 platform=@PLATFORM@
 source=thirdparty
 maintainer=cindy-fnos

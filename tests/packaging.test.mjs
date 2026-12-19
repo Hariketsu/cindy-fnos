@@ -22,6 +22,10 @@ for (const [arch, platform, login, image] of [
     assert.match(manifest, new RegExp(`^platform=${platform}$`, 'm'));
     assert.doesNotMatch(manifest, /@VERSION@|@PLATFORM@/);
     assert.match(manifest, /^micro_app=true$/m);
+    assert.match(manifest, /^desc=在飞牛 NAS（fnOS）上原生运行 Cindy AI Agent（非官方社区移植）$/m);
+    for (const name of ['LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md']) {
+      assert.equal(read(file(`app/legal/${name}`)), read(new URL(`../${name}`, import.meta.url)));
+    }
     const scopes = JSON.parse(read(file('config/resource')))['api-scope'];
     for (const scope of ['trim.file.path', 'trim.file.sharedAccess', 'trim.file.userAccess']) assert.ok(scopes.includes(scope), scope);
     assert.equal(read(file('app/adapter/bridge/fnos-bridge.js')), read(new URL('../bridge/fnos-bridge.js', import.meta.url)));
@@ -140,6 +144,9 @@ for (const [omit, diagnostic] of [
   ['cindy-host/resources/web/assets/vendor-DEF.js', /vendor-DEF\.js/],
   ['cindy-host/resources/web/shim.js', /shim\.js/],
   ['bridge/fnos-bridge.js', /fnos-bridge\.js/],
+  ['LICENSE', /LICENSE/],
+  ['NOTICE', /NOTICE/],
+  ['THIRD_PARTY_NOTICES.md', /THIRD_PARTY_NOTICES/],
 ]) {
   test(`FPK rejects missing ${omit}`, t => rejectsPackage(t, { omit }, diagnostic));
 }
