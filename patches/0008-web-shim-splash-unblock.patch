@@ -1,31 +1,82 @@
-# Local patch 0008 (fix upstream v0.1.192 web shim splash deadlock)
-# Upstream issue: TBD (v0.1.192 web shim Proxy returns truthy rejected Promises for
-#                 authGetOrgSplashSync and localDb.migration.observeHost, keeping
-#                 SplashScreen mounted forever on Host Web)
-# Removal:        Delete once upstream web shim handles both methods and upstream.lock moves past it.
+# Local patch 0008 (fix upstream v0.1.192 web shim splash deadlock & device-status crashes)
+# Upstream issue: TBD (v0.1.192 apps/web/shim.js Proxy returns truthy rejected Promises for
+#                 authGetOrgSplashSync and localDb.migration.observeHost keeping SplashScreen
+#                 mounted forever, and omits deviceLink.getPeerLinks / getWolStatus so the
+#                 Devices & Status modal crashes on links.map / offlineTargets)
+# Removal:        Delete once upstream web shim handles these methods and upstream.lock moves past it.
 
 diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
-index e3db9f08e4..eb209cf8e4 100644
+index e3db9f08e4..d195dd5402 100644
 --- a/apps/host/src/web-shim.test.mjs
 +++ b/apps/host/src/web-shim.test.mjs
-@@ -756,3 +756,12 @@ test('custom provider management and discovery routes reach Host service and del
+@@ -44,7 +44,7 @@ function browser(respond = () => ({}), script = source, openEvents = (_url, { si
+   calls.length = 0;
+   const close = () => listeners.get('pagehide')?.({ persisted: false });
+   cleanups.push(close);
+-  return { api: window.electronAPI, window, calls, redirects, opened, focus: () => listeners.get('focus')?.(), close };
++  return { api: window.electronAPI, window, Promise: vm.runInContext('Promise', context), calls, redirects, opened, focus: () => listeners.get('focus')?.(), close };
+ }
+ 
+ test('browser-only task actions preserve synchronous paths and same-origin navigation', async () => {
+@@ -756,3 +756,31 @@ test('custom provider management and discovery routes reach Host service and del
    assert.deepEqual(JSON.parse(JSON.stringify(received)), [{}]);
    b.close();
  });
 +
-+test('startup splash hooks return synchronous null org splash and omit desktop-only host migration observer', async () => {
-+  const b = browser(() => ({}));
++test('device topology receives a frozen empty peer link snapshot', async () => {
++  const { api } = browser();
++  const peerLinks = await api.deviceLink.getPeerLinks();
++  assert.deepEqual(structuredClone(peerLinks), { links: [], relayRttMs: null });
++  assert.ok(Object.isFrozen(peerLinks));
++  assert.ok(Object.isFrozen(peerLinks.links));
++});
++
++test('offline device cards receive an empty Wake-on-LAN snapshot', async () => {
++  const { api } = browser();
++  const status = await api.deviceLink.getWolStatus();
++  assert.deepEqual(structuredClone(status), {
++    offlineTargets: {}, remotePowerEnabledDeviceIds: [], outdatedProxyDeviceIds: [],
++  });
++});
++
++test('startup hooks distinguish synchronous splash values from asynchronous notifications', async () => {
++  const b = browser();
 +  assert.equal(b.api.authGetOrgSplashSync(), null);
 +  assert.equal(b.api.localDb.migration.observeHost, undefined);
-+  assert.equal(await b.api.cindyMediaStorage.reportDraftUrls([]), undefined);
-+  assert.equal(await b.api.mainConfirmation.notifyReady(), undefined);
-+  b.close();
++  const report = b.api.cindyMediaStorage.reportDraftUrls([]);
++  const ready = b.api.mainConfirmation.notifyReady();
++  assert.ok(report instanceof b.Promise);
++  assert.ok(ready instanceof b.Promise);
++  assert.equal(await report, undefined);
++  assert.equal(await ready, undefined);
 +});
 diff --git a/apps/web/shim.js b/apps/web/shim.js
-index f0147f93de..576e5ddc57 100644
+index f0147f93de..6b53eff452 100644
 --- a/apps/web/shim.js
 +++ b/apps/web/shim.js
-@@ -693,6 +693,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -395,6 +395,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     billingCatalog: Object.freeze({ products: Object.freeze([]), plans: Object.freeze([]) }),
+     billingBalance: Object.freeze({ available: '0' }),
+     deviceLinkDevices: Object.freeze({ devices: Object.freeze([]) }),
++    deviceLinkPeerLinks: Object.freeze({ links: Object.freeze([]), relayRttMs: null }),
++    deviceLinkWolStatus: Object.freeze({
++      offlineTargets: Object.freeze({}),
++      remotePowerEnabledDeviceIds: Object.freeze([]),
++      outdatedProxyDeviceIds: Object.freeze([]),
++    }),
+     remoteSshHosts: Object.freeze({ hosts: Object.freeze([]) }),
+     usageHistory: Object.freeze({
+       generatedAt: Date.now(),
+@@ -649,6 +655,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'maker.schedule.listSidebarIndexRuns': () => STATIC.emptyList,
+     'deviceLink.getState': () => STATIC.deviceLinkState,
+     'deviceLink.listDevices': () => STATIC.deviceLinkDevices,
++    'deviceLink.getPeerLinks': () => STATIC.deviceLinkPeerLinks,
++    'deviceLink.getWolStatus': () => STATIC.deviceLinkWolStatus,
+     'deviceLink.mirrorCache.getSessionList': () => STATIC.emptyList,
+     'deviceLink.mirrorCache.putSessionList': () => undefined,
+     'localDb.sessions.setPinnedCardSummaries': () => undefined,
+@@ -693,6 +701,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      },
      'localThemes.listSync': () => STATIC.localThemes,
      'authHasPersistedSessionHintSync': () => Boolean(boot.auth?.user),
@@ -33,7 +84,7 @@ index f0147f93de..576e5ddc57 100644
      'appearanceSettings.getSync': () => settingsMirror.appearance,
      'appearanceSettings.get': () => Promise.resolve({ value: settingsMirror.appearance, overrides: {} }),
      'appearanceSettings.setPatch': async (args) => {
-@@ -925,6 +926,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -925,6 +934,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'remoteSsh.listHosts': () => [],
      'localDb.maintenance.getLastResult': () => null,
      'localDb.maintenance.chooseBackupDirectory': () => ({ canceled: true }),
@@ -42,7 +93,7 @@ index f0147f93de..576e5ddc57 100644
      'localDb.maintenance.scan': () => ({ sessions: 0, messages: 0, estimatedBytes: 0 }),
      'localDb.maintenance.schedule': () => unsupported('localDb.maintenance.schedule'),
      'localDb.maintenance.openLastBackupDirectory': () => unsupported('localDb.maintenance.openLastBackupDirectory'),
-@@ -1280,6 +1283,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -1280,6 +1291,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'appDisplayVersion': appVersion,
      'appDisplayVersionDetail': `cindy-host (${appVersion})`,
      'preferredSystemLocale': 'zh-CN',

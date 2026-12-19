@@ -9,10 +9,10 @@
 
 diff --git a/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts b/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
 new file mode 100644
-index 0000000000..0aa87286c8
+index 0000000000..f591bffb53
 --- /dev/null
 +++ b/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,103 @@
 +import fs from 'node:fs';
 +import os from 'node:os';
 +import path from 'node:path';
@@ -91,11 +91,36 @@ index 0000000000..0aa87286c8
 +  expect(leafOpenFlags).toHaveLength(1);
 +  expect(leafOpenFlags[0] & LINUX_O_PATH).toBe(0);
 +});
++
++it.runIf(process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() !== 0)(
++  'pins a leaf through an execute-only ancestor and rejects traversal without search permission',
++  () => {
++    const leaf = path.join(scratch, 'profile');
++    fs.mkdirSync(leaf);
++    const leafStat = fs.statSync(leaf, { bigint: true });
++    try {
++      fs.chmodSync(scratch, 0o111);
++      expect(() => fs.readdirSync(scratch)).toThrow(expect.objectContaining({ code: 'EACCES' }));
++      const pinned = openMaintenanceDirectory(leaf);
++      try {
++        expect(pinned.identity).toBe(`${leafStat.dev}:${leafStat.ino}`);
++        expect(fs.readdirSync(pinned.path)).toEqual([]);
++      } finally {
++        pinned.close();
++      }
++
++      fs.chmodSync(scratch, 0o000);
++      expect(() => openMaintenanceDirectory(leaf)).toThrow(expect.objectContaining({ code: 'EACCES' }));
++    } finally {
++      fs.chmodSync(scratch, 0o700);
++    }
++  },
++);
 diff --git a/apps/desktop/src/main/utils/maintenanceDirectory.ts b/apps/desktop/src/main/utils/maintenanceDirectory.ts
-index b4ee316284..510ddf7c36 100644
+index b4ee316284..589e82243b 100644
 --- a/apps/desktop/src/main/utils/maintenanceDirectory.ts
 +++ b/apps/desktop/src/main/utils/maintenanceDirectory.ts
-@@ -15,6 +15,23 @@ interface DirectoryOptions {
+@@ -15,6 +15,26 @@ interface DirectoryOptions {
    expectedIdentity?: string;
  }
  
@@ -109,7 +134,10 @@ index b4ee316284..510ddf7c36 100644
 +  try {
 +    return fs.openSync(name, fs.constants.O_RDONLY | flags);
 +  } catch (error) {
-+    if (isAncestor && LINUX_O_PATH !== undefined && (error as NodeJS.ErrnoException).code === 'EACCES') {
++    if (
++      process.platform === 'linux' && isAncestor && LINUX_O_PATH !== undefined &&
++      (error as NodeJS.ErrnoException).code === 'EACCES'
++    ) {
 +      return fs.openSync(name, LINUX_O_PATH | flags);
 +    }
 +    throw error;
@@ -119,7 +147,7 @@ index b4ee316284..510ddf7c36 100644
  export function openMaintenanceDirectory(directory: string, options: DirectoryOptions = {}): MaintenanceDirectory {
    const { createTail, parent, expectedIdentity } = options;
    if (!path.isAbsolute(directory)) throw Error('Absolute directory required');
-@@ -46,7 +63,7 @@ export function openMaintenanceDirectory(directory: string, options: DirectoryOp
+@@ -46,7 +66,7 @@ export function openMaintenanceDirectory(directory: string, options: DirectoryOp
        }
        if (!entry.isDirectory() || !entry.ino) throw Error('Directory is redirected');
        const flags = fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY;
