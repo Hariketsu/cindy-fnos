@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { artwork, buildPackage, renderer, sandbox } from './fixtures.mjs';
@@ -29,6 +30,31 @@ for (const [arch, platform, login, image] of [
     for (const name of artwork) assert.equal(read(file(`app/adapter/brand/${name}.${image}`)), `${name} ${image}`);
   });
 }
+
+test('cmd/main honors the packaged login region even with a conflicting inherited environment', t => {
+  const file = buildPackage(t, { login: '1' }).unpack();
+  fs.mkdirSync(file('var/logs'), { recursive: true });
+  fs.mkdirSync(file('var/run'));
+  fs.mkdirSync(file('etc'));
+  fs.writeFileSync(file('etc/region'), 'cn');
+  fs.writeFileSync(file('app/host/release.json'), JSON.stringify({ region: 'global' }));
+  fs.unlinkSync(file('app/host/bin/node'));
+  fs.symlinkSync(process.execPath, file('app/host/bin/node'));
+  // Only the Host CLI is synthetic. Use the real lifecycle script and release reader.
+  fs.writeFileSync(file('app/host/cindy-host'), `#!/bin/sh
+[ "$1" = login ] || exit 0
+printf '%s %s\\n' "$2" "\${CINDY_HOST_REGION:-packaged}"
+`);
+  const result = spawnSync('bash', [file('cmd/main'), 'host-login', 'apple'], {
+    encoding: 'utf8', timeout: 5000,
+    env: {
+      TRIM_APPDEST: file('app'), TRIM_PKGVAR: file('var'), TRIM_PKGETC: file('etc'),
+      TRIM_PKGHOME: file('.'), CINDY_HOST_REGION: 'cn',
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^--method=apple (packaged|global)\n$/);
+});
 
 function rejectsPackage(t, options, diagnostic) {
   const result = buildPackage(t, options);

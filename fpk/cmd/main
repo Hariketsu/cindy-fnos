@@ -56,7 +56,10 @@ host_env() {
   export HOME="${TRIM_PKGHOME}"
   export CINDY_HOST_DATA_DIR="${DATA_DIR}"
   export CINDY_HOST_PORT=0                      # random loopback port, published in host-endpoint.json
-  if [ -z "${RELEASE_REGION}" ]; then
+  if [ -n "${RELEASE_REGION}" ]; then
+    # An inherited override must not conflict with the packaged release.json.
+    unset CINDY_HOST_REGION
+  else
     export CINDY_HOST_REGION="${REGION}"
   fi
   export CINDY_HOST_CREDENTIAL_KEY_FILE="${KEY_FILE}"
