@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { matchRoute } from './routes.mjs';
 import { readBrandImage } from './brand.mjs';
+import { handoffPage } from './handoff.mjs';
 import { createLogin } from './login.mjs';
 import { FORBIDDEN_PAGE, UNAVAILABLE_PAGE, loginPage } from './pages.mjs';
 import { createUpstream } from './upstream.mjs';
@@ -380,6 +381,11 @@ export function createAdapter(config) {
       } else {
         sendJson(res, 404, { error: 'not_found' });
       }
+      return;
+    }
+    if (pathname === '/_fnos/handoff' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const { status, html } = await handoffPage(prefix, url.searchParams.getAll('path'), config.pathLabelResolver);
+      sendHtml(res, status, html);
       return;
     }
     if (pathname === '/_fnos/login' || pathname.startsWith('/_fnos/login/')) { await handleLogin(req, res, pathname, url.searchParams); return; }
