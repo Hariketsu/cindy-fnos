@@ -3,7 +3,22 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import { buildPackage } from './fixtures.mjs';
+
+function pngTopLeftAlpha(buf) {
+  const idat = [];
+  for (let offset = 8; offset < buf.length;) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.toString('ascii', offset + 4, offset + 8);
+    if (type === 'IDAT') idat.push(buf.subarray(offset + 8, offset + 8 + length));
+    offset += 12 + length;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  // First scanline byte is the filter type (0=None, 1=Sub, 2=Up, 3=Avg, 4=Paeth);
+  // for pixel (0,0) all left/up neighbors are 0, so byte 4 is always the exact alpha.
+  return raw[4];
+}
 
 test('FPK uninstall wizard defaults to preserving Cindy data and credentials', t => {
   const file = buildPackage(t).unpack();
@@ -40,6 +55,7 @@ test('FPK package and launcher use matching 64px and 256px RGBA icons', t => {
     assert.equal(icon.readUInt32BE(16), size, `${name} width`);
     assert.equal(icon.readUInt32BE(20), size, `${name} height`);
     assert.equal(icon[25], 6, `${name} must have an RGBA color type`);
+    assert.equal(pngTopLeftAlpha(icon), 0, `${name} must use rounded transparent corners (fnOS icon guideline)`);
   }
 });
 
