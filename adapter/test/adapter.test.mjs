@@ -132,6 +132,26 @@ describe('adapter with a fixed Host port', () => {
     assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
   });
 
+  test('injects fnos-bridge and serves bridge scripts when bridgeDir is populated', async () => {
+    const bridgeDir = tempDir();
+    fs.writeFileSync(path.join(bridgeDir, 'fnos-bridge.js'), 'window.__bridgeLoaded=true;');
+    fs.writeFileSync(path.join(bridgeDir, 'sdk.js'), 'export class TrimApp {}');
+    fs.writeFileSync(path.join(bridgeDir, 'secret.js'), 'nope');
+    const bCtx = await startAdapter({ dataDir, hostPort: host.port, bridgeDir });
+    try {
+      const idx = await request(bCtx.socketPath, { path: `${PREFIX}/`, headers: { accept: 'text/html' } });
+      assert.equal(idx.status, 200);
+      assert.ok(idx.body.includes(`<script src="${PREFIX}/shim.js"></script><script src="${PREFIX}/_fnos/fnos-bridge.js"></script>`), idx.body);
+      const bridgeRes = await request(bCtx.socketPath, { path: `${PREFIX}/_fnos/fnos-bridge.js` });
+      assert.equal(bridgeRes.status, 200);
+      assert.match(bridgeRes.headers['content-type'], /text\/javascript/);
+      assert.equal(bridgeRes.body, 'window.__bridgeLoaded=true;');
+      const sdkRes = await request(bCtx.socketPath, { path: `${PREFIX}/_fnos/sdk.js` });
+      assert.equal(sdkRes.status, 200);
+      assert.equal((await request(bCtx.socketPath, { path: `${PREFIX}/_fnos/secret.js` })).status, 404);
+    } finally { await bCtx.close(); }
+  });
+
   test('SSE events arrive incrementally', async () => {
     const start = Date.now();
     const times = await new Promise((resolve, reject) => {

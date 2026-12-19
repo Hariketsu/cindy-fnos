@@ -13,3 +13,4 @@ desktop_uidir=ui
 desktop_applaunchname=cindy.main
 ctl_stop=true
 checkport=false
+micro_app=true

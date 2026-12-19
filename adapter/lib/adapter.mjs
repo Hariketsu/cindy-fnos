@@ -1,6 +1,7 @@
 // fnOS gateway (Unix socket, /app/cindy/...) -> Cindy Host (loopback HTTP).
 import fs from 'node:fs';
 import http from 'node:http';
+import path from 'node:path';
 import { matchRoute } from './routes.mjs';
 import { readBrandImage } from './brand.mjs';
 import { createLogin } from './login.mjs';
@@ -122,6 +123,10 @@ export function createAdapter(config) {
   const login = createLogin({ command: config.loginCommand, spawn: config.spawn, warn, onExit: () => upstream.invalidate() });
   const loginMethods = config.loginMethods?.length ? config.loginMethods : ['wechat'];
   const loginPath = `${prefix}/_fnos/login`;
+  const bridgeDir = config.bridgeDir;
+  const extraScripts = bridgeDir && fs.existsSync(path.join(bridgeDir, 'fnos-bridge.js'))
+    ? [...EXTRA_SCRIPTS, '/_fnos/fnos-bridge.js']
+    : EXTRA_SCRIPTS;
 
   /** The Host's /health, or null when it cannot be read right now. */
   async function hostHealth() {
@@ -283,7 +288,7 @@ export function createAdapter(config) {
       try { stopping = JSON.parse(body.toString('utf8'))?.error === 'host_stopping'; } catch {}
       if (stopping) { sendUnavailable(req, res); return; }
     }
-    if (inject) body = Buffer.from(injectIndex(body.toString('utf8'), prefix), 'utf8');
+    if (inject) body = Buffer.from(injectIndex(body.toString('utf8'), prefix, extraScripts), 'utf8');
     const headers = responseHeaders(upRes, endpoint);
     delete headers['content-length'];
     res.writeHead(upRes.statusCode, upRes.statusMessage, { ...headers, 'content-length': body.length });
@@ -313,9 +318,18 @@ export function createAdapter(config) {
     }
     if (!originAllowed(req)) { sendJson(res, 403, { error: 'origin_not_allowed' }); return; }
     if (pathname.startsWith('/_fnos/brand/') && (req.method === 'GET' || req.method === 'HEAD')) {
-      const image = await readBrandImage(config.brandDir, pathname.slice('/_fnos/brand/'.length).replace(/\.png$/, ''));
-      if (image) sendBody(res, 200, 'image/png', image, { 'cache-control': 'public, max-age=86400' });
+      const image = await readBrandImage(config.brandDir, pathname.slice('/_fnos/brand/'.length).replace(/\.(png|webp)$/, ''));
+      if (image) sendBody(res, 200, image.contentType, image.body, { 'cache-control': 'public, max-age=86400' });
       else sendJson(res, 404, { error: 'not_found' });
+      return;
+    }
+    if ((pathname === '/_fnos/fnos-bridge.js' || pathname === '/_fnos/sdk.js') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const file = bridgeDir && path.join(bridgeDir, path.basename(pathname));
+      if (file && fs.existsSync(file)) {
+        sendBody(res, 200, 'text/javascript; charset=utf-8', fs.readFileSync(file));
+      } else {
+        sendJson(res, 404, { error: 'not_found' });
+      }
       return;
     }
     if (pathname === '/_fnos/login' || pathname.startsWith('/_fnos/login/')) { await handleLogin(req, res, pathname, url.searchParams); return; }

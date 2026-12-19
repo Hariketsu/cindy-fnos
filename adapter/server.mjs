@@ -29,6 +29,7 @@ const adapter = createAdapter({
   prefix: env.CINDY_FNOS_PREFIX || '/app/cindy',
   loginCommand: env.CINDY_FNOS_MAIN || undefined,
   brandDir: fileURLToPath(new URL('./brand', import.meta.url)),
+  bridgeDir: fileURLToPath(new URL('./bridge', import.meta.url)),
   loginMethods: (env.CINDY_FNOS_LOGIN_METHODS || '').split(/\s+/).filter(Boolean),
   log: env.CINDY_FNOS_LOG !== '0',
 });

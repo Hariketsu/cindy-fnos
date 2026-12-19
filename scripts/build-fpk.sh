@@ -6,10 +6,9 @@
 # Output: build/fpk/cindy-<version>-<arch>.fpk
 #
 # CINDY_FNOS_VERSION        package version (default 0.1.0)
-# CINDY_FNOS_ADAPTER_LOGIN  set to 0 for a test package without the adapter's
-#                           sign-in page: the adapter then passes signed-out
-#                           users to the original Cindy login page, which needs
-#                           the Host's web sign-in (patches/0005)
+# CINDY_FNOS_ADAPTER_LOGIN  set to 1 to fall back to the adapter's CLI sign-in
+#                           page instead of Cindy's native web sign-in (patches/0005).
+#                           Default: 0 (use Cindy's native web login page).
 set -euo pipefail
 
 ARCH=${1:-arm64}
@@ -26,7 +25,7 @@ STAGE=$OUT/cindy
 rm -rf "$STAGE" && mkdir -p "$OUT"
 cp -R "$ROOT/fpk" "$STAGE"
 find "$STAGE" -name .gitkeep -delete
-if [[ ${CINDY_FNOS_ADAPTER_LOGIN:-1} == 0 ]]; then
+if [[ ${CINDY_FNOS_ADAPTER_LOGIN:-0} == 0 ]]; then
   # Without CINDY_FNOS_MAIN the adapter has no sign-in command and turns its page off.
   sed -i.bak 's/ CINDY_FNOS_MAIN="${SELF}"//' "$STAGE/cmd/main" && rm "$STAGE/cmd/main.bak"
   grep -q CINDY_FNOS_MAIN "$STAGE/cmd/main" && { echo "Could not remove CINDY_FNOS_MAIN from cmd/main." >&2; exit 1; }
@@ -40,14 +39,35 @@ rsync -a --exclude test --exclude '*.test.mjs' "$ROOT/adapter/" "$STAGE/app/adap
 chmod +x "$STAGE/cmd/"* "$STAGE/app/host/cindy-host" "$STAGE/app/host/bin/node"
 
 # The adapter's sign-in page reuses the original login artwork. The renderer's file
-# names carry build hashes, and the Host is stopped during sign-in, so copy them
-# under stable names for the adapter to serve itself (adapter/lib/brand.mjs).
+# names carry build hashes (and may be .png or .webp), and the Host is stopped
+# during sign-in, so copy them under stable names for adapter/lib/brand.mjs.
 mkdir -p "$STAGE/app/adapter/brand"
 for name in hero@2x wordmark@2x wordmark-dark@2x slogan@2x slogan-dark@2x; do
-  src=$(ls "$STAGE/app/host/resources/web/assets/$name"-*.png 2>/dev/null | head -n1)
+  src=$(ls "$STAGE/app/host/resources/web/assets/$name"-*.png "$STAGE/app/host/resources/web/assets/$name"-*.webp 2>/dev/null | head -n1 || true)
   [[ -n $src ]] || { echo "Missing renderer asset $name in the Host release." >&2; exit 1; }
-  cp "$src" "$STAGE/app/adapter/brand/$name.png"
+  ext="${src##*.}"
+  cp "$src" "$STAGE/app/adapter/brand/$name.$ext"
 done
+
+# Package fnos-bridge and @trimjs/web-app (fetched on demand because upstream
+# declares no license and is not vendored in git).
+SDK_VERSION=0.6.0
+SDK_CACHE="$ROOT/build/cache/trimjs-web-app-${SDK_VERSION}.js"
+if [[ -f "$ROOT/bridge/fnos-bridge.js" ]]; then
+  mkdir -p "$STAGE/app/adapter/bridge"
+  cp "$ROOT/bridge/fnos-bridge.js" "$STAGE/app/adapter/bridge/fnos-bridge.js"
+  if [[ ! -f "$SDK_CACHE" ]] && command -v npm >/dev/null 2>&1; then
+    mkdir -p "$ROOT/build/cache"
+    tmp_sdk=$(mktemp -d)
+    if ( cd "$tmp_sdk" && npm pack "@trimjs/web-app@$SDK_VERSION" --silent >/dev/null && tar -xzf trimjs-web-app-*.tgz ); then
+      cp "$tmp_sdk/package/dist/index.js" "$SDK_CACHE"
+    fi
+    rm -rf "$tmp_sdk"
+  fi
+  if [[ -f "$SDK_CACHE" ]]; then
+    cp "$SDK_CACHE" "$STAGE/app/adapter/bridge/sdk.js"
+  fi
+fi
 
 ( cd "$OUT" && "$ROOT/scripts/fnpack" build --directory "$STAGE" )
 mv "$STAGE"/*.fpk "$OUT/cindy-$VERSION-$ARCH.fpk" 2>/dev/null || mv "$OUT"/cindy.fpk "$OUT/cindy-$VERSION-$ARCH.fpk"
