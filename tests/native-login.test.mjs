@@ -22,20 +22,22 @@ const mime = { js: 'text/javascript', css: 'text/css' };
 // would before making a socket request: the Adapter also accepts prefix-stripped paths.
 async function fetchAssets(socket, html) {
   const fetched = new Map();
-  const tags = html.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<(script|link)\s+([^>]+)>/gi);
+  const markup = html.replace(/<!--[\s\S]*?-->/g, '');
+  const href = /<base\s+[^>]*?\bhref\s*=\s*["']([^"']*)["']/i.exec(markup)?.[1];
+  const documentBase = new URL(href ?? '', page);
+  const tags = markup.matchAll(/<(script|link)\s+([^>]+)>/gi);
   for (const [, tag, attrs] of tags) {
     const key = tag.toLowerCase() === 'script' ? 'src' : 'href';
     const attr = new RegExp(`(?:^|\\s)${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s]+))`, 'i').exec(attrs);
     if (!attr) continue;
-    const url = new URL(attr[1] ?? attr[2] ?? attr[3], page);
+    const url = new URL(attr[1] ?? attr[2] ?? attr[3], documentBase);
     assert.equal(url.origin, page.origin, `external asset ${url}`);
     assert.ok(url.pathname.startsWith(page.pathname), `escaped gateway ${url.pathname}`);
     const path = url.pathname + url.search;
     const res = await request(socket, { path });
     assert.equal(res.status, 200, path);
-    const expected = mime[url.pathname.split('.').at(-1)];
-    assert.ok(expected, `unexpected asset ${path}`);
-    assert.equal(res.headers['content-type']?.split(';')[0], expected, path);
+    const expected = /\.css$/.test(url.pathname) ? /^text\/css\b/i : /^(?:application|text)\/javascript\b/i;
+    assert.match(res.headers['content-type'] ?? '', expected, path);
     assert.ok(res.body.length, `empty asset ${path}`);
     assert.ok(!fetched.has(path), `duplicate tag ${path}`);
     fetched.set(path, res.body);
@@ -111,6 +113,10 @@ test('native web login through the packaged Adapter', async t => {
       `${prefix}/shim.js`, bridge, `${prefix}/assets/index-ABC.js`,
       `${prefix}/assets/vendor-DEF.js`, `${prefix}/assets/index-ABC.css`,
     ]);
+    const bridgeSource = fs.readFileSync(new URL('../bridge/fnos-bridge.js', import.meta.url), 'utf8');
+    for (const [url, content] of assets) {
+      assert.equal(content, url === bridge ? bridgeSource : web(url.slice(prefix.length)), url);
+    }
     // Execute the classic bootstrap scripts in document order, as in a standalone tab.
     const win = { document: {} };
     win.window = win.top = win;
@@ -163,6 +169,13 @@ test('native web login through the packaged Adapter', async t => {
       assert.equal(res.status, 200);
       await assert.rejects(fetchAssets(socket, res.body), /escaped gateway \/assets\//);
     }
+  });
+
+  await t.test('an external document base moves even prefixed URLs off the gateway', async () => {
+    html = index(shim).replace('<head>', '<head><base href="https://other.example/">');
+    const res = await get();
+    assert.equal(res.status, 200);
+    await assert.rejects(fetchAssets(socket, res.body), /external asset/);
   });
 
   await t.test('asset checks catch missing bundles and HTML served as JavaScript', async () => {

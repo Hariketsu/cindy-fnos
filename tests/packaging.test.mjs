@@ -76,6 +76,8 @@ for (const [reason, html] of [
   ['an encoded dot segment', renderer.replace('vendor-DEF', '%2e%2e/vendor-DEF')],
   ['a non-executable entry', entry.replace('<script ', '<script type="application/json" ')],
   ['a template-only entry', `<template>${entry}</template>`],
+  ['a noscript-only entry', `<noscript>${entry}</noscript>`],
+  ['an external document base', renderer.replace('<head>', '<head><base href="https://other.example/">')],
 ]) {
   test(`FPK rejects ${reason}`, t => rejectsPackage(t, { html }, /CINDY_WEB_BASE/));
 }

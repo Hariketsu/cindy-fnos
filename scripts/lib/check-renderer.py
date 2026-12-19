@@ -15,13 +15,13 @@ def require_file(asset):
 
 
 class Renderer(HTMLParser):
-    templates = 0
+    inert_depth = 0
     has_entry = False
 
     def handle_starttag(self, tag, attrs):
-        if tag == 'template':
-            self.templates += 1
-        if self.templates or tag not in ('script', 'link'):
+        if tag in ('template', 'noscript'):
+            self.inert_depth += 1
+        if self.inert_depth or tag not in ('script', 'link', 'base'):
             return
         # HTML uses the first occurrence of a duplicate attribute.
         attributes = dict(reversed(attrs))
@@ -29,6 +29,11 @@ class Renderer(HTMLParser):
         if key not in attributes:
             return
         url = (attributes[key] or '').strip()
+        if tag == 'base':
+            # Even /app/cindy/... resolves against the origin of the document base.
+            if url.startswith('//') or '\\' in url or urlsplit(url).scheme:
+                sys.exit(f'External document base overrides CINDY_WEB_BASE={BASE}')
+            return
         if tag == 'link' and url.startswith('data:'):
             return
         asset = unquote(urlsplit(url).path[len(BASE):])
@@ -41,8 +46,8 @@ class Renderer(HTMLParser):
             self.has_entry = True
 
     def handle_endtag(self, tag):
-        if tag == 'template' and self.templates:
-            self.templates -= 1
+        if tag in ('template', 'noscript') and self.inert_depth:
+            self.inert_depth -= 1
 
 
 # The Host adds the shim tag when serving the page. It need not occur in index.html.
