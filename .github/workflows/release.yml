@@ -1,0 +1,187 @@
+name: Release
+
+'on':
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version without v (defaults to the tag version or 0.0.0-ci)
+        type: string
+        required: false
+      region:
+        description: Cindy edition
+        type: choice
+        options: [cn, global]
+        default: cn
+      publish_release:
+        description: Publish a GitHub Release for this build
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CINDY_HOST_REGION: ${{ inputs.region || 'cn' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
+      upstream_version: ${{ steps.metadata.outputs.upstream_version }}
+      upstream_commit: ${{ steps.metadata.outputs.upstream_commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - id: metadata
+        name: Validate release metadata
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ -z $VERSION ]]; then
+            if [[ $GITHUB_REF_TYPE == tag ]]; then
+              VERSION=${GITHUB_REF_NAME#v}
+            else
+              VERSION=0.0.0-ci
+            fi
+          fi
+          if [[ ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]; then
+            echo '::error::Expected a package version such as 0.3.0 or 0.3.0-rc.1'
+            exit 1
+          fi
+          if [[ $CINDY_HOST_REGION != cn && $CINDY_HOST_REGION != global ]]; then
+            echo '::error::Expected region cn or global'
+            exit 1
+          fi
+          upstream_version=$(sed -n 's/^version=//p' upstream.lock)
+          upstream_commit=$(sed -n 's/^commit=//p' upstream.lock)
+          if [[ ! $upstream_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9_.-]+)?$ || ! $upstream_commit =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error file=upstream.lock::Expected a release version and full commit SHA'
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=$upstream_version" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=$upstream_commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.3'
+      - name: Run offline tests
+        run: node --test 'adapter/test/**/*.test.mjs' 'bridge/test/**/*.test.mjs' 'tests/**/*.test.mjs'
+      - name: Check scripts
+        run: |
+          for script in scripts/*.sh scripts/lib/*.sh scripts/dev-vm/*.sh scripts/fnpack fpk/cmd/* tests/*.sh tools/fnos-probe/*.sh; do
+            bash -n "$script"
+          done
+          python3 -m py_compile scripts/lib/check-renderer.py
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      ARCH: ${{ matrix.arch }}
+      CINDY_BUILD_BACKEND: docker
+      CINDY_FNOS_VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22.22.3'
+      - name: Check native architecture and free disk space
+        run: |
+          if [[ $(dpkg --print-architecture) != "$ARCH" ]]; then
+            echo "::error::Expected a native $ARCH runner"
+            exit 1
+          fi
+          source scripts/lib/build-machine.sh
+          if (( $(cindy_free_gb "$PWD") < 20 )); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          fi
+          df -h .
+          # build-host.sh enforces the 10 GiB minimum before starting Docker.
+      - name: Fetch the required fnOS SDK
+        run: |
+          mkdir -p build/cache
+          archive=$(npm pack --ignore-scripts --silent --pack-destination "$RUNNER_TEMP" @trimjs/web-app@0.6.0)
+          sdk=build/cache/trimjs-web-app-0.6.0.js
+          tar -xOzf "$RUNNER_TEMP/$archive" package/dist/index.js > "$sdk"
+          test -s "$sdk"
+      - name: Build Cindy Host
+        run: ./scripts/build-host.sh "$ARCH"
+      - name: Build fnOS package
+        run: ./scripts/build-fpk.sh "$ARCH"
+      - name: Checksum package
+        working-directory: build/fpk
+        run: |
+          package="cindy-$CINDY_FNOS_VERSION-$ARCH.fpk"
+          test -s "$package"
+          sha256sum "$package" > "$package.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cindy-${{ matrix.arch }}
+          path: |
+            build/fpk/cindy-${{ env.CINDY_FNOS_VERSION }}-${{ matrix.arch }}.fpk
+            build/fpk/cindy-${{ env.CINDY_FNOS_VERSION }}-${{ matrix.arch }}.fpk.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [verify, build]
+    if: github.event_name == 'push' || inputs.publish_release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cindy-*
+          merge-multiple: true
+      - name: Verify both packages and combine checksums
+        run: |
+          amd64="cindy-$VERSION-amd64.fpk"
+          arm64="cindy-$VERSION-arm64.fpk"
+          sha256sum "$amd64" "$arm64" > SHA256SUMS.txt
+          cat "$amd64.sha256" "$arm64.sha256" | cmp - SHA256SUMS.txt
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          UPSTREAM_VERSION: ${{ needs.verify.outputs.upstream_version }}
+          UPSTREAM_COMMIT: ${{ needs.verify.outputs.upstream_commit }}
+        run: |
+          tag="v$VERSION"
+          # --target only takes effect when gh creates a new tag.
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$tag" <<< "$refs"; then
+            commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$tag" --jq .sha)
+            if [[ $commit != "$GITHUB_SHA" ]]; then
+              echo "::error::Tag $tag points to a different commit"
+              exit 1
+            fi
+          elif [[ $GITHUB_EVENT_NAME == push ]]; then
+            echo '::error::The pushed tag no longer exists'
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Cindy for fnOS $tag" \
+            --notes "Cindy for fnOS $tag · $CINDY_HOST_REGION edition · amd64 and arm64
+
+          Upstream [Cindy v$UPSTREAM_VERSION](https://github.com/makecindy/cindy/commit/$UPSTREAM_COMMIT) ($UPSTREAM_COMMIT), pinned in upstream.lock.
+
+          Download the .fpk for your NAS architecture and verify it against SHA256SUMS.txt." \
+            "cindy-$VERSION-amd64.fpk" "cindy-$VERSION-arm64.fpk" SHA256SUMS.txt
