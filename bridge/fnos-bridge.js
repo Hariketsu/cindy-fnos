@@ -18,6 +18,40 @@
     return typeof value === 'string' && value.startsWith('/') && !value.startsWith('//') && !/[\x00-\x1F\x7F]/.test(value);
   }
 
+  function isSafeLocalPath(value) {
+    return isAbsPosixPath(value) && !/\/\.{1,2}(?:\/|$)/.test(value);
+  }
+
+  function isDisplayText(value) {
+    return typeof value === 'string' && value.trim() !== '' && !/[\x00-\x1F\x7F]/.test(value);
+  }
+
+  async function resolveDisplayPath(win, prefix, absPath, language) {
+    if (!isSafeLocalPath(absPath)) return absPath;
+    try {
+      let url = `${prefix}/_fnos/path-label?path=${encodeURIComponent(absPath)}`;
+      if (isDisplayText(language)) url += `&language=${encodeURIComponent(language)}`;
+      const response = await win.fetch(url, { mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+      if (!response.ok) return absPath;
+      const { label } = await response.json();
+      return isDisplayText(label) ? label : absPath;
+    } catch {
+      return absPath;
+    }
+  }
+
+  function consumeHandoffPath(win) {
+    const key = 'cindy_fnos_handoff_path';
+    try {
+      const storage = win.sessionStorage;
+      const path = storage.getItem(key);
+      if (path !== null) storage.removeItem(key);
+      return isSafeLocalPath(path) ? path : null;
+    } catch {
+      return null;
+    }
+  }
+
   function extractPickedPath(result) {
     if (!result || result.code !== 0) return null;
     const list = Array.isArray(result.data) ? result.data : (typeof result.data === 'string' ? [result.data] : []);
@@ -112,13 +146,67 @@
     });
   }
 
+  function subscribePlatform(sdk, update) {
+    if (typeof sdk.$on !== 'function' || sdk.isWeb === false || sdk.isStandaloneWeb === true) return [];
+    // A missing or slow event bus must not delay the existing native methods.
+    return ['theme', 'language'].map(async key => {
+      const event = `os/${key}`;
+      const listener = value => {
+        if (!isDisplayText(value)) return;
+        if (key === 'theme' && value !== 'dark' && value !== 'light') return;
+        update(key, value);
+      };
+      try {
+        const off = await sdk.$on(event, listener);
+        // @trimjs/web-app 0.6 returns Promise<void> and requires the original listener.
+        return typeof off === 'function' ? off : () => sdk.$off?.(event, listener);
+      } catch {}
+    });
+  }
+
   function installFnosBridge(win, options = {}) {
     if (!win || !win.electronAPI) return { active: false, ready: Promise.resolve(null) };
-    const state = { active: false, config: null, sdk: null };
     const prefix = normalizePrefix(options.prefix ?? win.__CINDY_BASE__);
+    const listeners = new Set();
+    const state = {
+      active: false, config: null, sdk: null,
+      get platformConfig() { return state.config; },
+      onPlatformChange(callback) {
+        listeners.add(callback);
+        return () => listeners.delete(callback);
+      },
+      resolveDisplayPath: path => resolveDisplayPath(win, prefix, path, state.config?.language),
+      consumeHandoffPath: () => consumeHandoffPath(win),
+    };
     const inIframe = options.inIframe ?? (win.top !== win);
     const loadSdk = options.loadSdk ?? (() => import(`${prefix}/_fnos/sdk.js`));
     const openUrl = options.openUrl ?? (url => win.open?.(url, '_blank', 'noopener,noreferrer'));
+
+    let closed = false;
+    let subscriptions = [];
+    if (inIframe) {
+      win.addEventListener?.('pagehide', event => {
+        if (event.persisted || closed) return;
+        closed = true;
+        listeners.clear();
+        for (const subscription of subscriptions) subscription.then(off => off?.()).catch(() => {});
+      });
+    }
+
+    function publishPlatform(config) {
+      const detail = Object.freeze({ ...config });
+      state.config = detail;
+      // Leave Cindy's own theme, locale and saved preferences untouched.
+      const dataset = win.document?.documentElement?.dataset;
+      if (dataset && (detail.theme === 'light' || detail.theme === 'dark')) dataset.fnosTheme = detail.theme;
+      if (dataset && isDisplayText(detail.language)) dataset.fnosLanguage = detail.language;
+      for (const callback of [...listeners]) {
+        try { Promise.resolve(callback(detail)).catch(() => {}); } catch {}
+      }
+      if (typeof win.CustomEvent === 'function') {
+        win.dispatchEvent?.(new win.CustomEvent('fnos:platform-change', { detail }));
+      }
+    }
 
     let sdkPromise = null;
     function getSdk() {
@@ -128,15 +216,19 @@
         try {
           const mod = await loadSdk();
           const TrimApp = mod?.TrimApp ?? mod?.default?.TrimApp ?? mod?.default;
-          if (typeof TrimApp !== 'function') return null;
+          if (closed || typeof TrimApp !== 'function') return null;
           const sdk = new TrimApp();
           if (typeof sdk.ready === 'function') await sdk.ready();
-          if (typeof sdk.getPlatformConfig !== 'function') return null;
+          if (closed || typeof sdk.getPlatformConfig !== 'function') return null;
           const config = await sdk.getPlatformConfig();
+          if (closed) return null;
           state.sdk = sdk;
-          state.config = config;
           state.active = true;
           syncTitle(win, sdk);
+          publishPlatform(config);
+          subscriptions = subscribePlatform(sdk, (key, value) => {
+            if (!closed && state.config[key] !== value) publishPlatform({ ...state.config, [key]: value });
+          });
           return sdk;
         } catch {
           return null;
