@@ -1,5 +1,4 @@
 #!/bin/bash
 
-### This script is called after the user uninstalls the application.
-
+# Only uninstall_init may remove data, while the installation is still present.
 exit 0
