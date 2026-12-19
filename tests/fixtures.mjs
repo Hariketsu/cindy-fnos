@@ -49,10 +49,11 @@ cindy_run_in_machine() { printf '%s\\n' "$2" > "$ROOT/machine-command"; }
   return { file, write, run };
 }
 
-export function buildPackage(t, { arch = 'amd64', login, html = renderer, image = 'png', omit, empty } = {}) {
+export function buildPackage(t, { arch = 'amd64', login, html = renderer, image = 'png', release = { region: 'cn' }, omit, empty } = {}) {
   const { file, write, run } = sandbox(t);
   const web = 'cindy-host/resources/web';
   write('cindy-host/cindy-host', '#!/bin/sh\n');
+  write('cindy-host/release.json', JSON.stringify(release));
   write('cindy-host/bin/node', 'fixture');
   write(`${web}/index.html`, html);
   write(`${web}/shim.js`, 'window.electronAPI = { base: window.__CINDY_BASE__ };');

@@ -62,7 +62,7 @@ flowchart TB
 | Cindy Host | 上游 `apps/host` + `patches/` | Agent Runtime（只打包 Pi）、任务与消息、凭据、数据库、Chromium | 已实现 |
 | fnOS Adapter | 本项目 `adapter/` | 飞牛网关与 Host 之间的身份、路由与安全边界；Cindy 之外的页面（登录、未就绪、错误） | 已实现 |
 | `cmd/main` | 本项目 `fpk/cmd/main` | 启停 Host 与 Adapter、设置 `PATH`、生成凭据密钥、优先读取 `release.json` 确定构建区域、提供可选 CLI 登录回退 | 已实现 |
-| 安装向导 | 本项目 `fpk/wizard/install`、`cmd/install_callback` | 安装向导配置（`v0.1.192` 起区域由构建时 `release.json` 锁定） | 已实现 |
+| 安装向导 | 本项目 `fpk/wizard/install`、`cmd/install_callback` | 安装向导显示 Host `release.json` 锁定的唯一版本，保留 `wizard_region` 兼容命令行安装 | 已实现 |
 | fnos-bridge | 本项目 `bridge/fnos-bridge.js` | 在飞牛 iframe 中用 `@trimjs/web-app` 覆盖目录/文件选择器、打开产物与窗口标题；独立浏览器中静默降级（见第 5 节） | 已实现（核心项） |
 
 ## 3. 一次请求经过什么
@@ -127,7 +127,7 @@ sequenceDiagram
   A-->>U: 进入 Cindy
 ```
 
-- **登录方式按版本决定**（安装向导选择，`cmd/main` 读取 `region`）：中国大陆版是微信，国际版是 Google 和 Apple。手机号、邮箱登录上游 Host 还不支持。
+- **命令行回退页的登录方式按构建版本决定**（`cmd/main` 优先读取 `release.json`，旧包才回退到 `region` 文件）。中国大陆版提供微信，国际版提供 Google 和 Apple。
 - **登录期间**，`status` 仍然报告应用在运行，避免应用中心把它当成崩溃。
 - **应用停止时**，`cmd/main` 用 `SIGUSR1` 让进行中的登录直接放弃，不再重启 Host。
 - **已知限制**：中国大陆版微信登录遇到「需绑定手机号 / 选择账号」时失败（上游 [#10599](https://github.com/makecindy/cindy/issues/10599)）。
@@ -150,7 +150,7 @@ Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里�
 
 | 阶段 | 现在 | P2 |
 |---|---|---|
-| 安装 | 在应用中心安装，向导选择 Cindy 版本。首次启动时生成凭据密钥 `$TRIM_PKGETC/credential.key`，升级时保留 | 向导说明 Agent 能在授权目录内读写文件、执行命令；创建 `cindy/workspace` 共享目录 |
+| 安装 | 在应用中心确认安装包对应的 Cindy 版本。首次启动时生成凭据密钥 `$TRIM_PKGETC/credential.key`，升级时保留 | 向导说明 Agent 能在授权目录内读写文件、执行命令；创建 `cindy/workspace` 共享目录 |
 | 首次打开 | 转到 Adapter 登录页，登录后进入原版 Cindy（见第 4 节） | — |
 | 日常使用 | 窗口里就是原版 Cindy | 默认工作区 `cindy/workspace`；选择目录时弹出飞牛原生选择器；Agent 的产物可以在飞牛文件管理器中打开 |
 | 右键文件 | — | 「打开方式 → 交给 Cindy」进入交接页，选择新建任务或加入当前任务、选择工作目录；需要授权时调用 `authorizeUserFile`；入口可在应用设置里关闭，交接页提供「记住选择」 |

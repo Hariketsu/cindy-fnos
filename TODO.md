@@ -13,6 +13,7 @@
 - [x] 构建脚本与生命周期适配 `v0.1.192`：`scripts/build-host.sh` 支持 `CINDY_HOST_REGION`（默认 `cn`，可选 `global`）并同步传给 Vite 与 `@cindy/host build --region`；`fpk/cmd/main` 优先读取 `release.json` 区域避免 `HOST_REGION_MISMATCH`；`scripts/dev-vm/kvm.sh` 与 `vm-ssh.sh` 支持运行时端口覆盖（`FNOS_VM_PORT`）
 - [x] **离线打包与网页入口回归测试**：`node --test adapter/test/ bridge/test/ tests/`，检查 Host 构建参数、fpk 暂存内容、原版登录默认值、首页全部脚本与链接的前缀及实际响应、桥接注入与请求头边界。模拟 Host 和 fnpack，未验证真实 SDK 授权。
 - [x] Host 构建使用 `upstream.lock` 的版本号，校验 `CINDY_HOST_VERSION` 后传给上游打包命令。已离线验证构建参数，实际 `release.json` 和界面页脚待下次构建验收。
+- [x] 安装向导按 Host `release.json` 显示唯一版本，保留 `wizard_region`。两种区域均已离线验证，应用中心的向导显示待实测。
 - [x] 产物瘦身：`scripts/prune-host.mjs`（`v0.1.192` 裁剪后仅剩 19,906 文件）
 
 进行中 / 下一步（按顺序）：
@@ -20,7 +21,7 @@
 1. [x] **集成构建并装进 VM**（2026-11-15）：fpk 装进 volume 2，飞牛桌面两个入口都打开原版界面（未登录状态），请求全部留在前缀内，见 [证据](docs/evidence/2026-11-15-p1-integration-install.md)
 2. [x] **网页首次登录**（2026-11-15）：安装向导选择版本（中国大陆版：微信；国际版：Google、Apple）；Adapter 的 `/_fnos/login`（原版风格）运行 `cmd/main host-login <方式>`（停 Host → `cindy-host login --no-open` → 重启 Host），`/connect` 也转到登录页。国际版 Apple 登录成功进入主界面，见 [证据](docs/evidence/2026-11-15-p1-integration-install.md)；中国大陆版微信登录受上游限制失败（见「上游事项」）
 3. [ ] **0.2.0 登录态全链路真机验收（需维护者账号）**：在 KVM `fnOS-dev`（已装好 `cindy 0.2.0` 运行中）用中国大陆版手机号 / 微信完成真实登录，验证流式对话、权限确认、自带 DeepSeek Key 创建自定义供应商与模型拉取、退出后原页重登、在已登录界面点选目录触发飞牛原生 `pickSharedFile` 对话框、以及 ext4（64KB 簇）实测体积
-4. [ ] **P2 其余飞牛原生整合**：右键文件「交给 Cindy」与交接页、卸载向导（询问是否保留数据/凭据）、严格 CSP、安装向导按构建版本提示（不再提供与包区域不匹配的选项）
+4. [ ] **P2 其余飞牛原生整合**：右键文件「交给 Cindy」与交接页、卸载向导（询问是否保留数据/凭据）、严格 CSP
 5. [ ] **P3 真机与发布**：在维护者 x86 真机 NAS 验收；配置 GitHub Actions 发布 x86 + ARM Release
 
 Adapter 集成时要验证 / 加固：

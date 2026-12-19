@@ -31,13 +31,60 @@ for (const [arch, platform, login, image] of [
   });
 }
 
+for (const [region, edition] of [['cn', '中国大陆版'], ['global', '国际版']]) {
+  test(`FPK locks the install wizard and fallback region to the ${region} Host tarball`, t => {
+    const file = buildPackage(t, { release: { region } }).unpack();
+    const wizard = JSON.parse(read(file('wizard/install')));
+    const items = wizard.flatMap(step => step.items);
+    const fields = items.filter(item => item.field === 'wizard_region');
+    assert.equal(fields.length, 1);
+    const [field] = fields;
+    assert.equal(field.type, 'radio');
+    assert.equal(field.initValue, region);
+    assert.deepEqual(field.options, [{ label: edition, value: region }]);
+    assert.ok(items.some(item => item.type === 'tips' && item.helpText.includes(edition)));
+    assert.doesNotMatch(JSON.stringify(wizard), /选择 Cindy 版本|@\w+@/);
+
+    // A custom parameter must not change the edition stored for legacy launches.
+    for (const value of [region, undefined, region === 'cn' ? 'global' : 'cn']) {
+      const etc = file(`etc-${value}`);
+      fs.mkdirSync(etc);
+      const result = spawnSync('bash', [file('cmd/install_callback')], {
+        encoding: 'utf8', env: { TRIM_PKGETC: etc, wizard_region: value },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(read(`${etc}/region`).trim(), region);
+    }
+    const existing = region === 'cn' ? 'global' : 'cn';
+    const etc = file('etc-existing');
+    fs.mkdirSync(etc);
+    fs.writeFileSync(`${etc}/region`, existing);
+    const result = spawnSync('bash', [file('cmd/install_callback')], { env: { TRIM_PKGETC: etc, wizard_region: region } });
+    assert.equal(result.status, 0);
+    assert.equal(read(`${etc}/region`), existing);
+  });
+}
+
+for (const empty of ['fpk/wizard/install', 'fpk/cmd/install_callback']) {
+  test(`FPK refuses to ship an unbound region in ${empty}`, t => rejectsPackage(t, { empty }, /@REGION@/));
+}
+
+for (const [reason, options] of [
+  ['missing metadata', { omit: 'cindy-host/release.json' }],
+  ['invalid JSON', { empty: 'cindy-host/release.json' }],
+  ['missing region', { release: {} }],
+  ['a non-string region', { release: { region: ['cn'] } }],
+  ['an unknown region', { release: { region: 'us' } }],
+]) {
+  test(`FPK rejects Host release.json with ${reason}`, t => rejectsPackage(t, options, /release\.json.*region/));
+}
+
 test('cmd/main honors the packaged login region even with a conflicting inherited environment', t => {
-  const file = buildPackage(t, { login: '1' }).unpack();
+  const file = buildPackage(t, { login: '1', release: { region: 'global' } }).unpack();
   fs.mkdirSync(file('var/logs'), { recursive: true });
   fs.mkdirSync(file('var/run'));
   fs.mkdirSync(file('etc'));
   fs.writeFileSync(file('etc/region'), 'cn');
-  fs.writeFileSync(file('app/host/release.json'), JSON.stringify({ region: 'global' }));
   fs.unlinkSync(file('app/host/bin/node'));
   fs.symlinkSync(process.execPath, file('app/host/bin/node'));
   // Only the Host CLI is synthetic. Use the real lifecycle script and release reader.
