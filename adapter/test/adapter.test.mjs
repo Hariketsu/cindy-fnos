@@ -8,6 +8,32 @@ import { request, startFakeHost, tempDir, GATEWAY_HEADERS } from './helpers.mjs'
 
 const PREFIX = '/app/cindy';
 
+function policy(res) {
+  const entries = res.headers['content-security-policy'].split(';').map(d => d.trim().split(/\s+/));
+  const csp = Object.fromEntries(entries.map(([name, ...values]) => [name, values.join(' ')]));
+  assert.equal(entries.length, Object.keys(csp).length, 'duplicate directives are ignored by browsers');
+  assert.equal(csp['default-src'], "'none'");
+  assert.equal(csp['frame-ancestors'], "'self'");
+  assert.equal(csp['object-src'], "'none'");
+  assert.equal(csp['base-uri'], "'self'");
+  assert.equal(csp['form-action'], "'self'");
+  assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
+  return csp;
+}
+
+function adapterPagePolicy(res, scripted = false) {
+  const csp = policy(res);
+  const nonce = res.body.match(/<style nonce="([\w+/=]+)">/)?.[1];
+  assert.ok(nonce && Buffer.from(nonce, 'base64').length >= 16);
+  assert.equal(csp['style-src'], `'nonce-${nonce}'`);
+  assert.equal(csp['script-src'], scripted ? `'nonce-${nonce}'` : "'none'");
+  if (scripted) assert.ok(res.body.includes(`<script nonce="${nonce}">`));
+  else assert.doesNotMatch(res.body, /<script\b/);
+  assert.equal(csp['img-src'], "'self'");
+  assert.equal(csp['connect-src'], "'self'");
+  return nonce;
+}
+
 test('injection preserves a Host base and nonce, follows a deferred shim and is idempotent', () => {
   const base = `<script nonce="abc">window.__CINDY_BASE__ = '${PREFIX}';</script>`;
   const other = `<script data-example=' src="/shim.js"' src="${PREFIX}/assets/app.js"></script>`;
@@ -62,6 +88,7 @@ describe('adapter with a fixed Host port', () => {
     assert.equal(res.status, 403);
     assert.match(res.headers['content-type'], /text\/html/);
     assert.match(res.body, /仅飞牛管理员可以使用 Cindy/);
+    adapterPagePolicy(res);
     assert.equal(host.seen.length, 0);
   });
 
@@ -187,12 +214,64 @@ describe('adapter with a fixed Host port', () => {
   test('replaces XFO/CSP, strips Set-Cookie, keeps redirects under the prefix', async () => {
     const res = await request(ctx.socketPath, { path: `${PREFIX}/assets/app.js` });
     assert.equal(res.status, 200);
-    assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
-    assert.equal(res.headers['content-security-policy'], "frame-ancestors 'self'");
+    assert.equal(policy(res)['script-src'], "'self'");
     assert.equal(res.headers['set-cookie'], undefined);
     const moved = await request(ctx.socketPath, { path: `${PREFIX}/assets/moved.js` });
     assert.equal(moved.status, 302);
     assert.equal(moved.headers.location, `${PREFIX}/assets/app.js`);
+  });
+
+  test('renderer CSP permits Host boot, Vite, styles, fonts, images and workers with same-origin connections', async () => {
+    const res = await request(ctx.socketPath, { path: `${PREFIX}/index.html` });
+    assert.equal(res.status, 200);
+    assert.match(res.body, /<script>window\.__cindyBoot=/);
+    assert.match(res.body, /<script>window\.__CINDY_BASE__=/);
+    const csp = policy(res);
+    assert.equal(csp['script-src'], "'self' 'unsafe-inline'");
+    assert.equal(csp['script-src-attr'], "'none'");
+    assert.equal(csp['style-src'], "'self' 'unsafe-inline'");
+    assert.equal(csp['img-src'], "'self' data: blob: https:");
+    assert.equal(csp['font-src'], "'self' data:");
+    assert.equal(csp['worker-src'], "'self' blob:");
+    assert.equal(csp['frame-src'], "'self' blob:");
+    assert.equal(csp['connect-src'], "'self'");
+  });
+
+  test('proxied API responses do not grant inline script execution', async () => {
+    const res = await request(ctx.socketPath, { method: 'POST', path: `${PREFIX}/api/echo`, body: '{}' });
+    assert.equal(res.status, 200);
+    const csp = policy(res);
+    assert.equal(csp['script-src'], "'self'");
+    assert.equal(csp['connect-src'], "'self'");
+  });
+
+  test('Host restrictions still apply alongside the Adapter policy except for frame ancestry', async () => {
+    host.server.prependOnceListener('request', (_, res) => {
+      res.setHeader('content-security-policy', ["default-src 'none'; frame-ancestors 'none'", "FRAME-ANCESTORS *; sandbox"]);
+    });
+    const res = await request(ctx.socketPath, { path: `${PREFIX}/assets/app.js` });
+    const policies = res.headers['content-security-policy'].split(/,\s*/);
+    assert.ok(policies.includes("default-src 'none'"));
+    assert.ok(policies.includes('sandbox'));
+    assert.ok(policies.some(p => p.includes("object-src 'none'") && p.includes("frame-ancestors 'self'")));
+    assert.equal(res.headers['content-security-policy'].match(/frame-ancestors/gi)?.length, 1);
+  });
+
+  for (const url of ['login', 'handoff?path=/vol1/note.md']) {
+    test(`Adapter ${url} uses fresh, matching script and style nonces`, async t => {
+      const local = await startAdapter({ dataDir, loginCommand: 'unused' });
+      t.after(local.close);
+      const get = () => request(local.socketPath, { path: `${PREFIX}/_fnos/${url}` });
+      const first = await get();
+      assert.equal(first.status, 200);
+      assert.notEqual(adapterPagePolicy(first, true), adapterPagePolicy(await get(), true));
+    });
+  }
+
+  test('invalid handoff disallows scripts', async () => {
+    const res = await request(ctx.socketPath, { path: `${PREFIX}/_fnos/handoff?path=invalid` });
+    assert.equal(res.status, 400);
+    adapterPagePolicy(res);
   });
 
   test('injects base and prefixed shim into index.html', async () => {
@@ -277,6 +356,7 @@ describe('adapter with a fixed Host port', () => {
       const page = await request(ctx.socketPath, { path: `${PREFIX}/`, headers: { accept: 'text/html,*/*' } });
       assert.equal(page.status, 503);
       assert.match(page.body, /Cindy 正在启动或暂时不可用/);
+      adapterPagePolicy(page);
       const api = await request(ctx.socketPath, { method: 'POST', path: `${PREFIX}/api/echo`, body: '{}', headers: { accept: 'application/json' } });
       assert.equal(api.status, 503);
       assert.deepEqual(JSON.parse(api.body), { error: 'host_unavailable' });
