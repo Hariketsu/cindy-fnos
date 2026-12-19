@@ -139,24 +139,25 @@ Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里�
 
 | 能力 | 桌面版 | 飞牛版 | 状态 |
 |---|---|---|---|
-| 选择工作目录 / 文件 | Electron `dialog.showOpenDirectory/File/Resource` | `showOpenDirectory` 和 `showOpenResource` 用 `sdk.pickSharedFile` 授权目录，`showOpenFile` 用 `sdk.pickUserFile({ directory: false })` 仅授权选中的文件 | 已接入，实际文件授权待验收 |
-| 打开文件 / 在文件夹中显示 | `openPath` / `showItemInFolder` | `sdk.openFile`（降级 `sdk.openFileManager`）/ `sdk.openFileManager`；HTTP(S) 链接用 `window.open` | 已实现 |
+| 选择工作目录 / 文件 | Electron `dialog.showOpenDirectory/File/Resource` | `showOpenDirectory` 和 `showOpenResource` 用 `sdk.pickSharedFile` 授权目录，`showOpenFile` 用 `sdk.pickUserFile({ directory: false })` 仅授权选中的文件 | 已实现，文件授权待 VM 实测 |
+| 打开文件 / 在文件夹中显示 | `openPath` / `showItemInFolder` | `sdk.openFile`（降级 `sdk.openFileManager`）/ `sdk.openFileManager`；HTTP(S) 链接在飞牛窗口内用 `window.open` | 已实现 |
 | 窗口标题 | `BrowserWindow.setTitle` | `MutationObserver` 同步 `document.title` 至 `sdk.setTitle` | 已实现 |
-| 主题、语言 | 跟随操作系统 | `sdk.getPlatformConfig()` 已在启动探针中读取，事件联动待补 | 部分实现 |
-| 路径展示 | 本地路径 | 后端 `trim.file.convertPath` | 待实现 |
+| 主题、语言 | 跟随操作系统 | `sdk.getPlatformConfig()` + `sdk.$on('os/theme' \| 'os/language')` 实时更新 `data-fnos-theme`/`data-fnos-language` 与 `fnos:platform-change` 事件（不覆盖 Cindy 偏好） | 已实现 |
+| 路径展示 | 本地路径 | 后端 `adapter/lib/path-convert.mjs` 经 Unix Socket 调 `trim.file.convertPath`，由 `GET /_fnos/path-label` 与 `/_fnos/handoff` 复用 | 已实现 |
+| 右键文件「交给 Cindy」 | 系统打开方式 | `fpk/app/ui/config` 注册 `noDisplay` + `fileTypes` 入口，Adapter 提供 `/_fnos/handoff` 交接页与 `cindy_fnos_handoff_path` 交接键 | 已实现 |
 
 如果当前环境不支持 JS SDK（系统版本低于 1.2.0401、在独立浏览器中打开、手机 App），则静默退回 shim 原本的行为。
 
 ## 6. 用户旅程
 
-| 阶段 | 现在 | P2 |
+| 阶段 | 已实现 | 后续优化 |
 |---|---|---|
-| 安装 | 在应用中心确认安装包对应的 Cindy 版本。首次启动时生成凭据密钥 `$TRIM_PKGETC/credential.key`，升级时保留。已有 `host-api-token` 却缺少密钥时，停止启动并提示恢复原密钥 | 向导说明 Agent 能在授权目录内读写文件、执行命令；创建 `cindy/workspace` 共享目录 |
-| 首次打开 | 转到 Adapter 登录页，登录后进入原版 Cindy（见第 4 节） | — |
-| 日常使用 | 窗口里就是原版 Cindy | 默认工作区 `cindy/workspace`；选择目录时弹出飞牛原生选择器；Agent 的产物可以在飞牛文件管理器中打开 |
-| 右键文件 | — | 「打开方式 → 交给 Cindy」进入交接页，选择新建任务或加入当前任务、选择工作目录；需要授权时调用 `authorizeUserFile`；入口可在应用设置里关闭，交接页提供「记住选择」 |
-| 异常 | 启动失败的原因写到应用中心（`TRIM_TEMP_LOGFILE`）；Host 未就绪时显示 Adapter 的 503 页 | 运行中出错时显示可读的错误页 |
-| 卸载 | 应用中心默认流程 | 卸载向导询问是否保留任务数据、凭据和工作区 |
+| 安装 | 在应用中心确认锁定版本的安装向导（含 Cindy 官方图标）；首次启动生成 `$TRIM_PKGETC/credential.key` 并跨升级保留；已有 `host-api-token` 却缺密钥时拒绝覆盖并给出恢复提示 | 创建/引导默认 `cindy/workspace` 共享工作区说明 |
+| 首次打开 | 默认直接进入 Cindy 原版网页登录页（手机号/微信/Apple/SSO 或国际版邮箱/Google/Apple），无需停机重启 Host | — |
+| 日常使用 | 窗口里就是原版 Cindy，严格 CSP 保护同源 iframe；目录/文件选择器、产物打开、标题与主题/语言联动均走 `fnos-bridge` | 实测 `pickUserFile` 授权后包用户直读 |
+| 右键文件 | 文件管理器「打开方式 → 交给 Cindy」打开 `/_fnos/handoff`，展示语义化路径、提供复制路径/提示词并一键跳转 Cindy 主界面 | 结合交接键自动填入输入框草稿 |
+| 异常 | 启动探针 20 秒内校验密钥、Host 端点与 `app.sock`，失败输出可读中文至 `TRIM_TEMP_LOGFILE` 并回滚当次进程；运行中 Host 不可用显示 503 页 | — |
+| 卸载 | `wizard/uninstall` 默认保留应用数据与凭据密钥；仅明确选择永久删除时，`uninstall_init` 校验同卷私有目录后安全清空并保留外部共享工作区 | 在图形界面实测删除路径 |
 
 ## 7. 重要取舍
 
