@@ -81,9 +81,15 @@ export function createPathConverter({
       }, timeoutMs);
       if (!text) return null;
       const reply = JSON.parse(text);
-      if (reply?.code !== 0 || reply.data?.status !== 0 || !Array.isArray(reply.data.result)) return null;
+      if (reply?.code !== 0) return null;
       if (reply.reqId != null && reply.reqId !== reqId) return null;
-      const label = reply.data.result.find(item => item?.path === absPath)?.semanticPath;
+      const items = Array.isArray(reply.data)
+        ? reply.data
+        : reply.data?.status === 0 && Array.isArray(reply.data.result)
+          ? reply.data.result
+          : null;
+      if (!items) return null;
+      const label = items.find(item => item?.path === absPath)?.semanticPath;
       if (!isLabel(label)) return null;
 
       cache.set(key, { label, expires: Date.now() + ttlMs });

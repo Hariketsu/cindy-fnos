@@ -153,6 +153,15 @@ test('cache evicts the least recently used path and expires even frequently read
   assert.deepEqual(api.requests.map(r => r.body.data.path[0]), ['/a', '/b', '/c', '/b', '/a']);
 });
 
+test('convertPath accepts direct-array data responses returned by fnOS 1.2 gateway', async t => {
+  const api = await gateway(t, (res, _reply) => {
+    const target = api.requests.at(-1).body.data.path[0];
+    res.end(JSON.stringify({ code: 0, data: [{ path: target, semanticPath: label }], msg: '' }));
+  });
+  const { convertPath } = createPathConverter(api);
+  assert.equal(await convertPath(file, { userId: '1000' }), label);
+});
+
 test('formatDisplayPath uses a valid label or keeps the literal path', () => {
   assert.equal(formatDisplayPath(file, label), label);
   assert.equal(formatDisplayPath(file, null), file);
