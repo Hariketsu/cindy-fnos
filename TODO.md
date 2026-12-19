@@ -40,6 +40,7 @@ Adapter 集成时要验证 / 加固：
 - [ ] 非管理员账号能否读取应用目录里的 600 文件（管理员可以，见平台笔记 `trimacl`）
 
 
+- [ ] Web 端误显「与另一个 Cindy 实例共用账号数据」。上游 shim 的 `authListAccounts` 用 `mutationAllowed: false` 限制账号操作，需上游区分 Web 只读和桌面实例冲突。保留限制，暂不在桥接层伪造权限或隐藏提示。
 - [ ] 应用图标：目前是 fnpack 默认图标；Cindy logo 属品牌素材，是否使用待用户决定
 - [ ] 后端开放 API `trim.system.getPlatformConfig` 返回 403（不阻塞，前端接口可用）
 - [ ] 重启后 SSH 公钥登录失效（优先级低，主要用 fnos-cli）
