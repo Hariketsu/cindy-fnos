@@ -144,16 +144,25 @@ scripts/fork-ci.sh <分支或 commit> [名字]   # 推到 fork 的 ci/<名字>�
 
 ### 打包 fpk 并装进 VM
 
-打包机需要 Bash、tar、rsync 和 Python 3（用标准库解析 `index.html`）。在准备打包的检出中运行 `node --test adapter/test/ bridge/test/ tests/`，可离线验证脚本默认值、打包内容和经 Adapter 加载的首页资源。测试用临时目录模拟 Host 发行包和 fnpack 的输出，不下载工具、不启动构建机。
+打包机需要 Bash、tar、rsync 和 Python 3（用标准库 `scripts/lib/check-renderer.py` 解析 `index.html`）。在准备打包的检出中运行完整离线检查（兼容 Node 22 与更高版本）：
+
+```bash
+node --test 'adapter/test/**/*.test.mjs' 'bridge/test/**/*.test.mjs' 'tests/**/*.test.mjs'
+for script in scripts/*.sh scripts/lib/*.sh scripts/dev-vm/*.sh scripts/fnpack fpk/cmd/* tests/*.sh tools/fnos-probe/*.sh; do bash -n "$script"; done
+python3 -m py_compile scripts/lib/check-renderer.py
+```
+
+测试用临时目录模拟 Host 发行包、fnpack 输出和飞牛开放 API Unix Socket，不下载工具、不启动构建机。
 
 飞牛经网关把应用放在 `/app/cindy/` 下，`build-host.sh` 默认使用此前缀。显式设置 `CINDY_WEB_BASE=/` 仅用于独立部署，`build-fpk.sh` 会拒绝根路径构建。
 
 ```bash
-CINDY_WEB_BASE=/app/cindy/ scripts/build-host.sh arm64      # 已有构建机时加 CINDY_BUILD_MACHINE=<名字>
-CINDY_FNOS_VERSION=<版本> scripts/build-fpk.sh arm64          # 输出 build/fpk/cindy-<版本>-arm64.fpk
+scripts/build-host.sh amd64                                   # Mac 开发 VM 用 arm64；默认 CINDY_WEB_BASE=/app/cindy/、CINDY_HOST_REGION=cn
+CINDY_FNOS_VERSION=<版本> scripts/build-fpk.sh amd64          # 输出 build/fpk/cindy-<版本>-amd64.fpk
 
 F() { .agents/skills/fnos-cli/scripts/fnos-cli --profile dev-vm --allow-insecure-http "$@"; }
-F app install-fpk build/fpk/cindy-<版本>-arm64.fpk --volume-id 2 \
+F app install-fpk build/fpk/cindy-<版本>-amd64.fpk --volume-id 1 \
+  --api-scope '{"trim.file.path":true,"trim.file.sharedAccess":true,"trim.file.userAccess":true}' \
   --custom-parameters '[{"key":"wizard_region","value":"cn"}]' --dry-run --yes   # 先预检，再去掉 --dry-run
 ```
 
@@ -241,6 +250,11 @@ x86_64 Linux 或已开启嵌套虚拟化（`/dev/kvm`）的 WSL2 可用 `scripts
 | 阶段验收抽查 | 用户最终确认体验 |
 
 其他步骤（构建、安装 fpk、浏览器自动化验证、截图与日志）由 Agent 完成，并在交付时附上证据。
+
+## GitHub Actions CI 与发布
+
+- `.github/workflows/ci.yml`：每次 push 到 `main`、PR 或手动触发运行，执行全套离线单测（Node 22.22.3）、全部脚本 `bash -n`、`check-renderer.py` 语法检查、补丁头检查，并从 `makecindy/cindy` 浅拉 `upstream.lock` 锁定的 commit 验证全部 `patches/*.patch` 可按顺序干净应用。
+- `.github/workflows/release.yml`：推送 `v*` tag 或手动触发运行（支持选 `region: cn | global` 与 `publish_release`），先跑完整离线校验，再在 `ubuntu-latest`（`amd64`）与 `ubuntu-24.04-arm`（`arm64`）上用 Docker 构建 Host 与 `.fpk`，核对并汇总 `SHA256SUMS.txt`，仅在最终 `release` 任务提升 `contents: write` 权限发布 GitHub Release。
 
 ## 验收证据
 

@@ -17,13 +17,14 @@
 | UI 路线 | 复用 Cindy 原版 Renderer + 无界面 Cindy Host | 界面像素级一致且由用户浏览器渲染；不选 Electron + 远程画面（输入法、清晰度、延迟都会打折扣） |
 | 上游关系 | 上游解耦，按发版节奏升级 `upstream.lock`；已提 PR 被动等待维护者确认，不阻塞本地产品迭代，缺失能力以聚焦的 `patches/` 过渡 | 避免被上游确认门长队拖停，同时保持不长期 fork |
 | 账号 | 贴合官方，使用 Cindy 账号登录（Host 的官方用法） | 账号承载远程访问、手机遥控、模型共享等核心价值 |
-| 开发期模型 | 使用 Cindy 账号提供的模型（Cindy AI，已用 GLM 5.3 Flash 走通）；自带 Key 的 DeepSeek 供应商待上游 Host 支持后再接入（[#10644](https://github.com/makecindy/cindy/issues/10644)） | 原计划用用户的临时 DeepSeek Key 以不消耗 Cindy 额度，但网页端保存自定义供应商需要的 Host 接口尚不存在（2026-11-15） |
+| 开发期模型 | 支持 Cindy 账号提供的模型（GLM 5.3 Flash 已走通）以及自带 Key 自定义供应商（本地补丁 `0007` 已实现，待 VM 实测） | 兼顾官方体验与自带 API Key 场景 |
 | 内置 Agent | **只内置 Pi**（另带 ripgrep 工具），不内置 Claude Code、Codex | 用户要求；也能减小包体积 |
 | Chromium | 内置 | 浏览器自动化与插件沙箱需要 |
 | 凭据密钥 | 应用自管：安装时生成，存于 `etc/`（0600，仅包用户可读） | 飞牛没有 Secret Service；NAS 重启后能自动恢复 |
 | 用户模型 | v1 仅管理员可用，共用一个 Cindy 账号 | Host 一个进程只服务一个账号 |
 | 账号区域 | 默认中国大陆版（`CINDY_HOST_REGION=cn`） | 飞牛 OS 的用户主要在中国大陆 |
-| 飞牛整合（v1） | 目录选择器、跟随主题/语言、在飞牛中打开产物、新标签页入口、默认工作区共享目录、窗口标题 + 路径语义化、卸载向导 + 可读错误、右键文件「交给 Cindy」 | 用飞牛原生能力替代 Electron 原生能力，这是「飞牛原生应用」感觉的来源 |
+| 应用图标 | 使用 Cindy 官方 Logo（64×64、256×256 PNG） | 维护者已授权，保持与 Cindy 桌面版一致的视觉辨识度 |
+| 飞牛整合（v1） | 目录/文件选择器、跟随主题/语言、打开产物、新标签页入口、窗口标题、路径语义化、安装/卸载向导、可读启动报错、右键文件「交给 Cindy」 | 用飞牛原生能力替代 Electron 原生能力，这是「飞牛原生应用」感觉的来源 |
 | 目标架构 | 发布 x86（用户的 NAS）与 ARM（开发用的 VM，同时覆盖 ARM 用户） | 开发环境是 Apple Silicon 上的 ARM 飞牛 |
 | 开源 | 开源到 GitHub | — |
 
@@ -39,8 +40,10 @@
 | Host 发行包可启动 | 已合入（[#10589](https://github.com/makecindy/cindy/pull/10589)） | — |
 | Web 首次登录 | 只能用 `cindy-host login` CLI，且只支持社交登录 | 浏览器内登录（[#10600](https://github.com/makecindy/cindy/issues/10600)，第一阶段 PR [#11048](https://github.com/makecindy/cindy/pull/11048)）；在此之前由 Adapter 包装 CLI。中国大陆版微信登录另受 [#10599](https://github.com/makecindy/cindy/issues/10599) 影响 |
 | 网页端模型选择器 | 已合入（[#10643](https://github.com/makecindy/cindy/pull/10643)） | — |
-| 自定义模型供应商 | 网页端无法保存（Host 无写入接口） | [#10644](https://github.com/makecindy/cindy/issues/10644)，第一个 PR [#11050](https://github.com/makecindy/cindy/pull/11050)（create 与 models-fetch） |
-| Host 本地模式（无账号） | Host 拒绝在无账号时启动 Runtime | [#10601](https://github.com/makecindy/cindy/issues/10601)，作为后续可选能力；网页端死入口已由 [#11049](https://github.com/makecindy/cindy/pull/11049) 隐藏 |
+| 自定义模型供应商 | 本地补丁 `0007` 已基于 `v0.1.192` 实现增删改、模型拉取与连接测试 | [#10644](https://github.com/makecindy/cindy/issues/10644)，PR [#11050](https://github.com/makecindy/cindy/pull/11050) 被动等待 |
+| Host 本地模式（无账号） | Host 拒绝在无账号时启动 Runtime | [#10601](https://github.com/makecindy/cindy/issues/10601)，作为后续可选能力；网页端死入口已由 [#11049](https://github.com/makecindy/cindy/pull/11049) 合入 |
+| `v0.1.192` Web shim 兼容 | 本地补丁 `0008` 修复启动黑幕死锁与「状态与设备」`deviceLink.getPeerLinks` / `getWolStatus` 崩溃 | 待提上游 issue |
+| Linux 仅穿越祖先目录 | 本地补丁 `0009` 为 `openMaintenanceDirectory` 在 Linux 祖先目录 `EACCES` 时回退 `O_PATH`（解决飞牛 `/vol1` `0000 root:root` 导致登录后 `HOST_DATABASE_UNAVAILABLE`） | 待提上游 issue |
 
 `X-Frame-Options`、Host 头校验这类问题由 Adapter 的反向代理处理（这是反向代理的正常职责），不需要上游改动。
 
@@ -76,17 +79,17 @@
 
 ### P2 · 飞牛原生整合
 
-- `fnos-bridge.js`：目录选择器、主题/语言、打开产物、`setTitle`、`convertPath`。
-- 右键文件「交给 Cindy」与交接页。
-- 卸载向导、`TRIM_TEMP_LOGFILE` 可读错误。
+- `fnos-bridge.js`：目录/文件选择器、主题/语言事件联动、打开产物、`setTitle`、路径语义化（`trim.file.convertPath`）。
+- 右键文件「交给 Cindy」与 `/_fnos/handoff` 交接页。
+- 卸载向导（默认保留数据与凭据）、`TRIM_TEMP_LOGFILE` 可读启动报错、严格 CSP、Cindy 官方 Logo。
 
-**验收**：[architecture.md](architecture.md) 中的「用户旅程」全部走通，并附截图。
+**进展（2026-12-19）**：全部代码与 178 项本地自动化测试已完成，`cindy 0.3.0` 已在 `fnOS-dev` 上完成官方 Logo、免重登升级保留、严格 CSP、主界面与交接页的真浏览器验证（见 [证据](evidence/2026-12-19-p2-native-integration-and-ci.md)）；剩余几项交互与 ext4 体积实测见 [TODO.md](../TODO.md)。
 
 ### P3 · 真机验收与发布
 
-- 构建 x86 包，在用户的 x86 NAS 上验收（何时安装、怎样安装由用户决定）。
-- GitHub Actions：拉取锁定的 commit → 打补丁 → 构建 → `fnpack build` → Release（x86 + ARM）。
-- README 中的功能可用性清单按实测结果更新。
+- GitHub Actions：已实现 `.github/workflows/ci.yml`（全套单测 + 语法检查 + 浅拉 `upstream.lock` 校验补丁）与 `.github/workflows/release.yml`（`amd64` + `arm64` 双架构 Docker 构建 `.fpk` + `SHA256SUMS.txt` + Release），待推送后首跑验证。
+- 构建 x86 包，在用户的 x86 NAS 上做最终验收（放在最后，何时安装、怎样安装由用户决定）。
+- README 中的功能可用性清单按真机实测结果最终定稿。
 
 **验收**：x86 真机通过 P1 和 P2 的全部验收项；从 Release 下载的安装包能直接安装。
 

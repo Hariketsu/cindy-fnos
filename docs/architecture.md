@@ -2,7 +2,7 @@
 
 > 本文回答：系统如何工作？为什么这样设计？做了哪些重要的技术取舍？
 > 当架构或取舍发生变化时，必须同步更新本文。
-> 标注「P2」的部分是已定的设计，尚未实现；进度见 [TODO.md](../TODO.md)。
+> 当前未完成项与验收进度见 [TODO.md](../TODO.md)。
 
 ## 1. 一句话
 
@@ -30,7 +30,7 @@ flowchart TB
   subgraph browser["用户浏览器：飞牛 Web 桌面"]
     E1["iframe 入口：Cindy"]
     E2["url 入口：Cindy（新标签页）"]
-    E3["打开方式：交给 Cindy（P2）"]
+    E3["打开方式：交给 Cindy"]
   end
 
   GW["飞牛统一网关<br/>校验 NAS 登录态，附加 X-Trim-* 请求头"]
@@ -60,10 +60,10 @@ flowchart TB
 | Renderer | 上游 `apps/desktop/src/renderer`，界面代码不改 | 全部界面与交互；构建时 `vite build --base /app/cindy/` | 已实现 |
 | Web shim | 上游 `apps/web/shim.js` + `patches/0004` | 在浏览器中提供 `window.electronAPI`，转发到 Host；`0004` 让请求带上子路径前缀 | 已实现 |
 | Cindy Host | 上游 `apps/host` + `patches/` | Agent Runtime（只打包 Pi）、任务与消息、凭据、数据库、Chromium | 已实现 |
-| fnOS Adapter | 本项目 `adapter/` | 飞牛网关与 Host 之间的身份、路由与安全边界；Cindy 之外的页面（登录、未就绪、错误） | 已实现 |
-| `cmd/main` | 本项目 `fpk/cmd/main` | 启停 Host 与 Adapter、设置 `PATH`、生成凭据密钥、优先读取 `release.json` 确定构建区域、提供可选 CLI 登录回退 | 已实现 |
-| 安装向导 | 本项目 `fpk/wizard/install`、`cmd/install_callback` | 安装向导显示 Host `release.json` 锁定的唯一版本，保留 `wizard_region` 兼容命令行安装 | 已实现 |
-| fnos-bridge | 本项目 `bridge/fnos-bridge.js` | 在飞牛 iframe 中用 `@trimjs/web-app` 覆盖目录/文件选择器、打开产物与窗口标题；独立浏览器中静默降级（见第 5 节） | 已实现（核心项） |
+| fnOS Adapter | 本项目 `adapter/` | 飞牛网关与 Host 之间的身份、完整 Origin、严格 CSP、白名单路由边界；右键交接页（`/_fnos/handoff`）、路径语义化接口（`/_fnos/path-label`）、未就绪/错误页与可选 CLI 登录页 | 已实现 |
+| `cmd/main` | 本项目 `fpk/cmd/main` | 启停 Host 与 Adapter、设置 `PATH`、生成凭据密钥、20 秒启动探针与 `TRIM_TEMP_LOGFILE` 可读报错、优先读取 `release.json` 确定构建区域、提供可选 CLI 登录回退 | 已实现 |
+| 安装与卸载向导 | 本项目 `fpk/wizard/{install,uninstall}`、`fpk/cmd/{install_callback,uninstall_init}` | 安装向导锁定 `release.json` 对应版本；卸载向导默认保留数据与凭据，仅明确选择删除时安全清空同卷私有目录 | 已实现 |
+| fnos-bridge | 本项目 `bridge/fnos-bridge.js` | 在飞牛 iframe 中用 `@trimjs/web-app` 覆盖目录/文件选择器、打开产物、窗口标题与主题/语言联动；提供展示路径解析与交接路径读取；独立浏览器静默降级（见第 5 节） | 已实现 |
 
 ## 3. 一次请求经过什么
 
@@ -81,11 +81,11 @@ sequenceDiagram
   G->>G: 校验 NAS 登录态
   G->>A: 经 app.sock 转发，附加 X-Trim-Userid / X-Trim-Isadmin
   A->>A: 只放行管理员（X-Trim-Isadmin=true）
-  A->>A: Origin 必须是 NAS 自身，检查后丢弃
+  A->>A: 校验完整 Origin（协议/主机/端口）必须是 NAS 自身，检查后丢弃
   A->>A: 去掉 /app/cindy 前缀（实测网关不剥离），按白名单匹配路由
   A->>H: loopback，改写 Host 头，注入 Host bearer
   H-->>A: 响应（JSON / SSE 流）
-  A->>A: 调整 iframe 相关的头（frame-ancestors）；首页 HTML 注入前缀与 shim 地址
+  A->>A: 下发严格 CSP 与 SAMEORIGIN；首页 HTML 注入前缀、shim 与 fnos-bridge
   A-->>B: 响应
 ```
 
@@ -167,7 +167,7 @@ Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里�
 | 反向代理 Adapter，而不是修改 Host 的安全校验 | Host 保持只监听 loopback 的安全边界，上游代码改动最少 | 多一个进程、多一跳代理 |
 | 上游优先，而不是 fork | 长期能跟随上游更新 | 部分能力要等上游合入 |
 | 应用自管凭据密钥，而不是系统密钥环 | NAS 重启后可以无人值守恢复 | 拿到 root 或磁盘就能解密 |
-| 网页登录包装 `cindy-host login`，而不是自己实现登录协议 | 不碰上游的登录代码 | 登录时要停一次 Host；能用的方式受 CLI 限制 |
+| 默认使用 Cindy 原版网页登录（`patches/0005`），保留 CLI 登录页作为可选回退 | 同进程内支持手机号/邮箱/微信/Google/Apple/SSO 与登出重登，不中断服务 | 上游合入前需随基线同步维护薄补丁 |
 | 仅管理员、单账号 | 安全边界简单清晰 | 家庭其他成员暂时不能各用各的 |
 | 只内置 Pi | 包更小，依赖更少 | 不能直接使用 Claude Code / Codex |
 
