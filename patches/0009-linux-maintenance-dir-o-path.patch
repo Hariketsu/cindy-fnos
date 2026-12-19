@@ -1,0 +1,130 @@
+# Local patch 0009 (Linux O_PATH fallback for execute-only ancestor directories)
+# Upstream issue: TBD (openMaintenanceDirectory opens every ancestor from / with
+#                 O_RDONLY | O_NOFOLLOW | O_DIRECTORY, failing with EACCES on Linux
+#                 execute-only ancestors such as fnOS /vol1 (mode 0000, root:root)
+#                 and causing openOwnerDatabase -> HOST_DATABASE_UNAVAILABLE)
+# Removal:        Delete once upstream accepts O_PATH fallback for intermediate
+#                 ancestor segments in maintenanceDirectory.ts and upstream.lock
+#                 moves past it.
+
+diff --git a/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts b/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
+new file mode 100644
+index 0000000000..0aa87286c8
+--- /dev/null
++++ b/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
+@@ -0,0 +1,78 @@
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { afterEach, beforeEach, expect, it, vi } from 'vitest';
++import { openMaintenanceDirectory } from '../maintenanceDirectory.js';
++
++const LINUX_O_PATH = (fs.constants as Record<string, number>).O_PATH ?? 0o10000000;
++
++let scratch: string;
++
++beforeEach(() => {
++  scratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-dir-test-')));
++});
++
++afterEach(() => {
++  vi.restoreAllMocks();
++  fs.rmSync(scratch, { recursive: true, force: true });
++});
++
++it.runIf(process.platform === 'linux')('falls back to O_PATH on Linux when an ancestor directory rejects O_RDONLY with EACCES', () => {
++  const ancestor = path.join(scratch, 'vol1');
++  const leaf = path.join(ancestor, 'profile');
++  fs.mkdirSync(leaf, { recursive: true });
++  const ancestorStat = fs.lstatSync(ancestor, { bigint: true });
++  const leafStat = fs.lstatSync(leaf, { bigint: true });
++
++  const realOpenSync = fs.openSync.bind(fs);
++  const ancestorOpenFlags: number[] = [];
++  vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
++    const targetPath = String(target);
++    const numericFlags = typeof flags === 'number' ? flags : 0;
++    if (path.basename(targetPath) === 'vol1' && (numericFlags & fs.constants.O_DIRECTORY) !== 0) {
++      ancestorOpenFlags.push(numericFlags);
++      if ((numericFlags & LINUX_O_PATH) === 0) {
++        const error = Object.assign(new Error(`EACCES: permission denied, open '${targetPath}'`), { code: 'EACCES' });
++        throw error;
++      }
++    }
++    return realOpenSync(target, flags, mode);
++  });
++
++  const pinned = openMaintenanceDirectory(leaf);
++  try {
++    expect(pinned.identity).toBe(`${leafStat.dev}:${leafStat.ino}`);
++    expect(fs.readdirSync(pinned.path)).toEqual([]);
++    expect(ancestorOpenFlags).toHaveLength(2);
++    expect(ancestorOpenFlags[0] & LINUX_O_PATH).toBe(0);
++    expect(ancestorOpenFlags[1] & LINUX_O_PATH).toBe(LINUX_O_PATH);
++    expect(ancestorOpenFlags[1] & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
++    expect(ancestorOpenFlags[1] & fs.constants.O_DIRECTORY).toBe(fs.constants.O_DIRECTORY);
++    expect(ancestorStat.isDirectory()).toBe(true);
++  } finally {
++    pinned.close();
++  }
++});
++
++it.runIf(process.platform === 'linux')('does not fall back to O_PATH when the leaf directory rejects O_RDONLY with EACCES', () => {
++  const ancestor = path.join(scratch, 'vol1');
++  const leaf = path.join(ancestor, 'profile');
++  fs.mkdirSync(leaf, { recursive: true });
++
++  const realOpenSync = fs.openSync.bind(fs);
++  const leafOpenFlags: number[] = [];
++  vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
++    const targetPath = String(target);
++    const numericFlags = typeof flags === 'number' ? flags : 0;
++    if (path.basename(targetPath) === 'profile' && (numericFlags & fs.constants.O_DIRECTORY) !== 0) {
++      leafOpenFlags.push(numericFlags);
++      const error = Object.assign(new Error(`EACCES: permission denied, open '${targetPath}'`), { code: 'EACCES' });
++      throw error;
++    }
++    return realOpenSync(target, flags, mode);
++  });
++
++  expect(() => openMaintenanceDirectory(leaf)).toThrow(/EACCES/);
++  expect(leafOpenFlags).toHaveLength(1);
++  expect(leafOpenFlags[0] & LINUX_O_PATH).toBe(0);
++});
+diff --git a/apps/desktop/src/main/utils/maintenanceDirectory.ts b/apps/desktop/src/main/utils/maintenanceDirectory.ts
+index b4ee316284..510ddf7c36 100644
+--- a/apps/desktop/src/main/utils/maintenanceDirectory.ts
++++ b/apps/desktop/src/main/utils/maintenanceDirectory.ts
+@@ -15,6 +15,23 @@ interface DirectoryOptions {
+   expectedIdentity?: string;
+ }
+ 
++const LINUX_O_PATH = (fs.constants as Record<string, number>).O_PATH
++  ?? (process.platform === 'linux'
++    && ['x64', 'arm64', 'ia32', 'arm', 'riscv64', 'loong64', 's390x'].includes(process.arch)
++    ? 0o10000000
++    : undefined);
++
++function openPinnedSegment(name: string, flags: number, isAncestor: boolean): number {
++  try {
++    return fs.openSync(name, fs.constants.O_RDONLY | flags);
++  } catch (error) {
++    if (isAncestor && LINUX_O_PATH !== undefined && (error as NodeJS.ErrnoException).code === 'EACCES') {
++      return fs.openSync(name, LINUX_O_PATH | flags);
++    }
++    throw error;
++  }
++}
++
+ export function openMaintenanceDirectory(directory: string, options: DirectoryOptions = {}): MaintenanceDirectory {
+   const { createTail, parent, expectedIdentity } = options;
+   if (!path.isAbsolute(directory)) throw Error('Absolute directory required');
+@@ -46,7 +63,7 @@ export function openMaintenanceDirectory(directory: string, options: DirectoryOp
+       }
+       if (!entry.isDirectory() || !entry.ino) throw Error('Directory is redirected');
+       const flags = fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY;
+-      const fd = fs.openSync(name, fs.constants.O_RDONLY | flags);
++      const fd = openPinnedSegment(name, flags, i < segments.length - 1);
+       fds.push(fd);
+       const stat = fs.fstatSync(fd, { bigint: true });
+       if (!stat.isDirectory() || stat.dev !== entry.dev || stat.ino !== entry.ino) throw Error('Directory changed');

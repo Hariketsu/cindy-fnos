@@ -137,6 +137,11 @@
   - [techysy/deepseek-harness-fnos](https://github.com/techysy/deepseek-harness-fnos) 直接内置离线 `node_modules`（fpk 约 120MB）。
   - 它们的依赖规模比 Cindy Host（约 30 万个文件）小一个量级，所以问题不明显。
 
+## 存储卷根目录 `/vol1` 权限（2026-12-19 实测）
+
+- `/vol1` 权限为 `0000`（`d---------`，`root:root`），应用用户 `cindy`（uid 999）可以沿路径穿越到 `/vol1/@appdata/cindy/profile`，但对 `/vol1` 调用 `open(O_RDONLY | O_DIRECTORY)` 会返回 `EACCES`；改用 Linux `O_PATH | O_NOFOLLOW | O_DIRECTORY`（`0o10000000`）可以正常打开并经 `/proc/self/fd/<fd>` 校验 inode 与向下穿越。
+- 上游 `openMaintenanceDirectory` 从 `/` 逐级用 `O_RDONLY | O_DIRECTORY` 打开所有祖先目录，会因此在登录打开账号数据库时抛出 `EACCES` 并触发 `HOST_DATABASE_UNAVAILABLE`。本地补丁 `patches/0009-linux-maintenance-dir-o-path.patch` 在 Linux 祖先目录段遇到 `EACCES` 时回退到 `O_PATH`（叶子目录仍强制 `O_RDONLY`）。
+
 ## 尚未验证
 
 - HTTPS（5667）下的行为与安全上下文
