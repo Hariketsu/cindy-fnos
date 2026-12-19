@@ -59,6 +59,9 @@ describe('web sign-in', () => {
     const out = await request(sock, { path: `${PREFIX}/` });
     assert.equal(out.status, 302);
     assert.equal(out.headers.location, LOGIN);
+    const direct = await request(sock, { path: `${PREFIX}/index.html` });
+    assert.equal(direct.status, 302);
+    assert.equal(direct.headers.location, LOGIN);
     const page = await request(sock, { path: LOGIN });
     assert.equal(page.status, 200);
     assert.match(page.body, /使用微信登录/);
