@@ -1,37 +1,25 @@
-Subject: web: let the browser shim run below a reverse proxy sub-path
+# Local patch 0004 (rebased to upstream v0.1.192 / 1387bd356f)
+# Upstream issue: https://github.com/makecindy/cindy/issues/10614 (gate #21420)
+# Upstream PR:    https://github.com/makecindy/cindy/pull/11047
+# Removal:        Delete once #11047 is merged and upstream.lock moves past it.
 
-Why: the web client only works at the site root. The shim calls the Host with
-root-absolute paths (/api/..., /chat, /events) and sends logout to /connect, so
-behind a reverse proxy that serves Cindy under a prefix (for example a NAS app
-gateway at /app/cindy/) every Host request leaves the prefix and fails. The
-shim now prefixes these paths with window.__CINDY_BASE__, which the proxy sets
-before the shim loads (a trailing slash is ignored). Unset or empty keeps
-today's paths exactly; a value that is not a same-origin path (URL, //host,
-backslash) is ignored. The renderer's own assets are handled by building it
-with Vite --base; nothing in this patch is specific to one proxy.
-Upstream: issue https://github.com/makecindy/cindy/issues/10614, PR https://github.com/makecindy/cindy/pull/11047
-Remove when: upstream web shim supports a path prefix (by this or another
-mechanism) without this patch.
 diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
-index 35cd9e02f9..15d1ed4114 100644
+index 3d8663e0a0..2fa702b121 100644
 --- a/apps/host/src/web-shim.test.mjs
 +++ b/apps/host/src/web-shim.test.mjs
 @@ -31,7 +31,7 @@ function browser(respond = () => ({}), script = source, openEvents = (_url, { si
-     location: { href: 'http://127.0.0.1:1234/#/cc-agent/old', replace(url) { redirects.push(url); } }, console, TextDecoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout,
+     document: { createElement: () => ({ dataset: {} }), head: { appendChild() {} } },
+     location: { href: 'http://127.0.0.1:1234/#/cc-agent/old', replace(url) { redirects.push(url); } }, console, TextDecoder, TextEncoder, AbortController, URL, URLSearchParams, setTimeout, clearTimeout,
      fetch: async (url, options) => {
-       // Keep the background event subscription pending, without timers/handles.
 -      if (url.startsWith('/events')) return openEvents(url, options);
 +      if (url.includes('/events?')) return openEvents(url, options);
        const body = JSON.parse(options.body);
        calls.push({ url, body, credentials: options.credentials });
        const result = await respond(url, body);
-@@ -84,6 +84,35 @@ test('both auth API shapes use the same Host routes', async () => {
+@@ -144,6 +144,33 @@ test('both auth API shapes use the same Host routes', async () => {
    assert.ok(b.calls.every(c => c.credentials === 'same-origin'));
  });
  
-+// Regression (#10614): behind a reverse proxy that serves the page below the
-+// site root, root-absolute Host paths left the prefix and reached the wrong
-+// server. Minimal input: one RPC, one chat turn, the event stream and logout.
 +test('a proxy path prefix reaches Host requests, chat, events and the logout redirect', async () => {
 +  const streams = [];
 +  const b = browser(() => ({}), `window.__CINDY_BASE__ = '/cindy/';${source}`, (url, { signal }) => {
@@ -46,10 +34,11 @@ index 35cd9e02f9..15d1ed4114 100644
 +  assert.ok(streams.length > 0 && streams.every(url => url.startsWith('/cindy/events?')), streams.join());
 +});
 +
-+// The prefix also feeds the logout redirect, so only a same-origin path counts.
-+// A URL, `//host` or a backslash (browsers read it as `/`) keeps root paths.
 +test('a prefix that is not a same-origin path is ignored', async () => {
-+  for (const value of ['https://evil.example', '//evil.example', '/\\evil.example', 42]) {
++  for (const value of [
++    'https://evil.example', '//evil.example', '/\\evil.example',
++    '/\t/evil.example', '/\n/evil.example', '/\r/evil.example', 42,
++  ]) {
 +    const b = browser(() => ({}), `window.__CINDY_BASE__ = ${JSON.stringify(value)};${source}`);
 +    await b.api.auth.getState();
 +    await b.api.authLogout();
@@ -62,87 +51,59 @@ index 35cd9e02f9..15d1ed4114 100644
    const b = browser(() => ({ granted: true, handled: true }));
    await b.api.ghosts.resolveInstallConsent('group-request', true);
 diff --git a/apps/web/shim.js b/apps/web/shim.js
-index a77af345ea..b344ebe96b 100644
+index 18d132e3ec..f3daf557b4 100644
 --- a/apps/web/shim.js
 +++ b/apps/web/shim.js
-@@ -76,6 +76,19 @@ import { startHostEventStream } from '@cindy/maker-shared/host-event-stream';
+@@ -65,6 +65,16 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
  
    const pending = new Map();
  
-+  /**
-+   * Path prefix of this page when a reverse proxy serves the web client below
-+   * the site root (for example `/cindy`). The proxy sets it before this script
-+   * runs; empty means the Host's own root, so every request path is unchanged.
-+   * Only a same-origin path is accepted: a URL, `//host` or a backslash (which
-+   * browsers read as `/`) is ignored, so the logout redirect cannot leave the site.
-+   */
 +  const base = (() => {
 +    const value = window.__CINDY_BASE__;
 +    const path = typeof value === 'string' ? value.replace(/\/+$/, '') : '';
-+    return /^\/(?!\/)[^\\]*$/.test(path) ? path : '';
++    return /^\/(?!\/)[^\\\x00-\x1F\x7F]*$/.test(path) ? path : '';
 +  })();
 +
-   /**
-    * The Desktop's own settings, inlined when the host serves this page. They
-    * come from the same files the Desktop main process reads, so the browser and
-@@ -109,7 +122,7 @@ import { startHostEventStream } from '@cindy/maker-shared/host-event-stream';
++  function withBase(path) {
++    return `${base}${path}`;
++  }
++
+   const boot = window.__cindyBoot ?? {};
+   installAnalyticsRegionGuard({
+     target: window,
+@@ -110,7 +120,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
  
    async function requestHost(path, args, method = 'POST', signal) {
      const headers = { 'content-type': 'application/json' };
 -    const response = await fetch(path, {
-+    const response = await fetch(`${base}${path}`, {
++    const response = await fetch(withBase(path), {
        method,
        signal,
        headers,
-@@ -299,7 +312,7 @@ import { startHostEventStream } from '@cindy/maker-shared/host-event-stream';
+@@ -282,7 +292,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
          agentKind: createOpts?.agentKind ?? 'claude-code',
        };
        const headers = { 'content-type': 'application/json' };
 -        const response = await fetch('/chat', {
-+        const response = await fetch(`${base}/chat`, {
++        const response = await fetch(withBase('/chat'), {
          method: 'POST',
          headers,
          body: JSON.stringify(body),
-@@ -735,7 +748,7 @@ import { startHostEventStream } from '@cindy/maker-shared/host-event-stream';
+@@ -652,7 +662,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'authSwitchAccount': () => unsupported('authSwitchAccount'),
      'authBeginAddAccount': () => ({ success: false, code: 'NOT_SUPPORTED', state: null }),
      'authCancelAddAccount': () => undefined,
 -    'authLogout': async () => { const result = await hostChannels['auth.logout'](); location.replace('/connect'); return result; },
-+    'authLogout': async () => { const result = await hostChannels['auth.logout'](); location.replace(`${base}/connect`); return result; },
++    'authLogout': async () => { const result = await hostChannels['auth.logout'](); location.replace(withBase('/connect')); return result; },
      'authGetAccountDeletionAvailability': () => ({ success: true, value: { available: false, reason: 'not_supported' } }),
      'authRequestAccountDeletionChallenge': () => ({ success: false, code: 'NOT_SUPPORTED' }),
      'authConfirmAccountDeletion': () => ({ success: false, code: 'NOT_SUPPORTED' }),
-@@ -1014,7 +1027,7 @@ import { startHostEventStream } from '@cindy/maker-shared/host-event-stream';
+@@ -919,7 +929,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      if (eventConnection) return;
      eventConnection = startHostEventStream({
        confirmations: true,
 -      open: (query, signal) => fetch(`/events${query}`, { credentials: 'same-origin', signal }),
-+      open: (query, signal) => fetch(`${base}/events${query}`, { credentials: 'same-origin', signal }),
++      open: (query, signal) => fetch(withBase(`/events${query}`), { credentials: 'same-origin', signal }),
        beforeEvents: async (signal) => {
          const auth = await requestHost('/api/auth/state', null, 'POST', signal);
          if (signal.aborted) return;
-diff --git a/docs/host/README.md b/docs/host/README.md
-index 366ed384f0..44b17525f0 100644
---- a/docs/host/README.md
-+++ b/docs/host/README.md
-@@ -77,6 +77,20 @@ CINDY_HOST_API=http://127.0.0.1:3456 pnpm --filter desktop dev
- - Electron 客户端模式覆盖任务、消息、供应商、能力、Agent 命令/技能、输入队列、交互与告警；
-   插件执行、MCP、scheduler、device-link、记忆/文件工具仍由 Desktop Runtime 承担（见上表 TODO）。
- 
-+## 部署在反向代理的子路径下
-+
-+反向代理把网页端放在某个路径下（例如 `https://nas.example/cindy/`）时，Host 本身不需要知道这个前缀，
-+由构建和代理完成三件事：
-+
-+1. 构建 renderer 时带上前缀：`pnpm --filter desktop exec vite build --config vite.renderer.config.ts --base=/cindy/`。
-+2. 代理去掉前缀后转发给 Host（`/cindy/api/...` → `/api/...`），并负责身份校验，例如由代理注入 Host bearer；
-+   Host 仍只监听 `127.0.0.1`。
-+3. 代理改写 Host 返回的首页：在 `<script src="/shim.js">` 之前设置 `window.__CINDY_BASE__ = '/cindy/'`，
-+   并把这个地址改为 `/cindy/shim.js`。shim 会在 `/api`、`/chat`、`/events` 请求和退出后跳转的
-+   `/connect` 前加上这个前缀；未设置时行为不变，不是同源路径的值（完整 URL、`//host`、含反斜杠）会被忽略。
-+
-+配对页 `/connect` 仍按根路径加载脚本，经代理部署时不要依赖它完成网页配对。
-+
- ## 验证
- 
- ```bash

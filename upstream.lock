@@ -1,4 +1,4 @@
-# Cindy upstream commit this repository builds against.
+# Cindy upstream commit this repository builds against (v0.1.192).
 # Bump deliberately: rebuild, rerun the probe/acceptance checks, then commit.
 repository=https://github.com/makecindy/cindy.git
-commit=fe0daea10eb0577158cb600abed50566304a633c
+commit=1387bd356f1a3b21d3d7a3a6e50fecc3fcbab036

@@ -5,10 +5,11 @@
 #        scripts/dev-vm/vm-ssh.sh --scp <local-file> <remote-path>
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+CLI_PORT=${FNOS_VM_PORT:-}
 # shellcheck disable=SC1091
 source "$ROOT/.env.local"
 : "${FNOS_VM_HOST:?set in .env.local}" "${FNOS_VM_USER:?}" "${FNOS_VM_PASSWORD:?}"
-PORT=${FNOS_VM_PORT:-22}
+PORT=${CLI_PORT:-${FNOS_VM_PORT:-22}}
 if [[ ${1:-} == --scp ]]; then
   CMD=(scp -P "$PORT" -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new "$2" "$FNOS_VM_USER@$FNOS_VM_HOST:$3")
 else

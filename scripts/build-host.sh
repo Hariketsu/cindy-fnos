@@ -10,6 +10,9 @@
 #                      assets resolve under that path; the proxy in front must also
 #                      set window.__CINDY_BASE__ for the shim (patches/0004).
 #                      Default: unset, renderer served at / as upstream.
+# CINDY_HOST_REGION    Cindy edition to package: cn | global (default: cn).
+#                      Passed to both Vite (VITE_CINDY_AUTH_REGION) and
+#                      @cindy/host build (--region) as required by v0.1.192+.
 # CINDY_BUILD_BACKEND  orb | docker (default: orb on macOS, docker on Linux)
 #
 # Why Debian 12: fnOS is Debian 12 (glibc 2.36). The release contains native
@@ -27,6 +30,11 @@ REPO=$(sed -n 's/^repository=//p' "$ROOT/upstream.lock")
 NODE_VERSION=22.22.3          # upstream .nvmrc
 PNPM_VERSION=11.28.9          # upstream packageManager
 HARNESSES=pi-bin,ripgrep-bin  # see docs/plan.md: only Pi is bundled
+REGION=${CINDY_HOST_REGION:-cn}
+if [[ $REGION != cn && $REGION != global ]]; then
+  echo "CINDY_HOST_REGION must be cn or global (got $REGION)" >&2
+  exit 1
+fi
 WEB_BASE=${CINDY_WEB_BASE:-}
 if [[ -n $WEB_BASE && ! $WEB_BASE =~ ^/([A-Za-z0-9._~-]+/)*$ ]]; then
   echo "CINDY_WEB_BASE must be an absolute path ending in /, e.g. /app/cindy/" >&2
@@ -77,11 +85,11 @@ git lfs pull --include='apps/desktop/native/sqlite-vec/linux-*'
 pnpm install --frozen-lockfile --config.confirmModulesPurge=false --os=linux --cpu=$NODE_ARCH    # also downloads the agent harness binaries; no TTY to confirm a modules purge
 CLI=\$(cd apps/host && node -p \"require('path').join(require('path').dirname(require.resolve('playwright-core/package.json')),'cli.js')\")
 node \"\$CLI\" install chromium   # Chromium bundled into the release
-pnpm --filter desktop exec vite build --config vite.renderer.config.ts ${WEB_BASE:+--base=$WEB_BASE}
+VITE_CINDY_AUTH_REGION=$REGION pnpm --filter desktop exec vite build --config vite.renderer.config.ts ${WEB_BASE:+--base=$WEB_BASE}
 
 rm -rf \$HOME/out && mkdir -p \$HOME/out
-CINDY_HOST_HARNESSES=$HARNESSES pnpm --filter @cindy/host build --output \$HOME/out/cindy-host
+CINDY_HOST_HARNESSES=$HARNESSES pnpm --filter @cindy/host build --output \$HOME/out/cindy-host --region $REGION
 node '$ROOT/scripts/prune-host.mjs' \$HOME/out/cindy-host   # see docs/fnos-platform-notes.md
 tar -C \$HOME/out -cf - cindy-host | gzip -1 > '$OUT/cindy-host-linux-$ARCH.tar.gz'
 "
-echo "Built $OUT/cindy-host-linux-$ARCH.tar.gz (upstream $COMMIT)"
+echo "Built $OUT/cindy-host-linux-$ARCH.tar.gz (upstream $COMMIT, region $REGION)"

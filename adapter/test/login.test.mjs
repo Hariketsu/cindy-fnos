@@ -138,16 +138,21 @@ describe('web sign-in', () => {
     assert.equal(fs.readFileSync(path.join(dir, 'method'), 'utf8'), 'apple\n');
   });
 
-  test('serves only the packaged login artwork', async () => {
+  test('serves only the packaged login artwork (png and webp)', async () => {
     const brandDir = tempDir();
-    fs.writeFileSync(path.join(brandDir, 'hero@2x.png'), 'png-bytes');
+    fs.writeFileSync(path.join(brandDir, 'hero@2x.webp'), 'webp-bytes');
+    fs.writeFileSync(path.join(brandDir, 'wordmark@2x.png'), 'png-bytes');
     fs.writeFileSync(path.join(brandDir, 'secret.png'), 'nope');
     const sock = await adapterWith(fakeMain(dir, 'exit 0'), undefined, { brandDir });
     const hero = await request(sock, { path: `${PREFIX}/_fnos/brand/hero@2x.png` });
     assert.equal(hero.status, 200);
-    assert.equal(hero.headers['content-type'], 'image/png');
-    assert.equal(hero.body, 'png-bytes');
-    for (const p of ['secret.png', '..%2Fhero@2x.png', 'wordmark@2x.png']) {
+    assert.equal(hero.headers['content-type'], 'image/webp');
+    assert.equal(hero.body, 'webp-bytes');
+    const wordmark = await request(sock, { path: `${PREFIX}/_fnos/brand/wordmark@2x.png` });
+    assert.equal(wordmark.status, 200);
+    assert.equal(wordmark.headers['content-type'], 'image/png');
+    assert.equal(wordmark.body, 'png-bytes');
+    for (const p of ['secret.png', '..%2Fhero@2x.png', 'slogan@2x.png']) {
       assert.equal((await request(sock, { path: `${PREFIX}/_fnos/brand/${p}` })).status, 404, p);
     }
   });

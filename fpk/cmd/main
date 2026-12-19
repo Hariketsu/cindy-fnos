@@ -24,9 +24,17 @@ SOCKET="${APP}/app.sock"
 LOGIN_PID="${RUN_DIR}/login.pid"         # set while `main host-login` runs
 SELF="$(readlink -f "$0")"               # the adapter runs `main host-login` through this path
 
-# Cindy edition chosen at install (cmd/install_callback); mainland China by default.
-REGION="$(head -n1 "${TRIM_PKGETC}/region" 2>/dev/null | tr -d '[:space:]')"
-case "${REGION}" in cn|global) ;; *) REGION=cn ;; esac
+# Cindy edition: v0.1.192+ releases lock region at build time in release.json,
+# and passing a different CINDY_HOST_REGION fails with HOST_REGION_MISMATCH.
+# Read the packaged release region first; fall back to TRIM_PKGETC/region for
+# legacy builds without a release region.
+RELEASE_REGION="$("${NODE}" -e "try{const r=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')).region;if(r==='cn'||r==='global')process.stdout.write(r);}catch{}" "${HOST_DIR}/release.json" 2>/dev/null)"
+if [ -n "${RELEASE_REGION}" ]; then
+  REGION="${RELEASE_REGION}"
+else
+  REGION="$(head -n1 "${TRIM_PKGETC}/region" 2>/dev/null | tr -d '[:space:]')"
+  case "${REGION}" in cn|global) ;; *) REGION=cn ;; esac
+fi
 # Browser sign-in methods `cindy-host login` supports for that edition.
 if [ "${REGION}" = global ]; then LOGIN_METHODS="google apple"; else LOGIN_METHODS="wechat"; fi
 
@@ -48,7 +56,9 @@ host_env() {
   export HOME="${TRIM_PKGHOME}"
   export CINDY_HOST_DATA_DIR="${DATA_DIR}"
   export CINDY_HOST_PORT=0                      # random loopback port, published in host-endpoint.json
-  export CINDY_HOST_REGION="${REGION}"
+  if [ -z "${RELEASE_REGION}" ]; then
+    export CINDY_HOST_REGION="${REGION}"
+  fi
   export CINDY_HOST_CREDENTIAL_KEY_FILE="${KEY_FILE}"
 }
 

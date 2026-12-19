@@ -41,6 +41,8 @@ qemu_common_args() {
   local dir=$1
   # shellcheck disable=SC1091
   source "$dir/vm.conf"
+  SSH_PORT=${FNOS_VM_PORT:-$SSH_PORT}
+  WEB_PORT=${FNOS_VM_WEB_PORT:-$WEB_PORT}
   QEMU_ARGS=(
     -name "$VM_NAME"
     -machine q35,accel=kvm
@@ -109,8 +111,6 @@ CONF
       exit 0
     fi
     qemu_common_args "$DIR"
-    # shellcheck disable=SC1091
-    source "$DIR/vm.conf"
     qemu-system-x86_64 "${QEMU_ARGS[@]}" -display none -daemonize
     echo "Started $NAME (pid $(cat "$DIR/qemu.pid")): Web UI http://127.0.0.1:${WEB_PORT}, SSH port ${SSH_PORT}"
     ;;

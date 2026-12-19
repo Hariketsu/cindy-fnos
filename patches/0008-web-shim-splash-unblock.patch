@@ -1,0 +1,52 @@
+# Local patch 0008 (fix upstream v0.1.192 web shim splash deadlock)
+# Upstream issue: TBD (v0.1.192 web shim Proxy returns truthy rejected Promises for
+#                 authGetOrgSplashSync and localDb.migration.observeHost, keeping
+#                 SplashScreen mounted forever on Host Web)
+# Removal:        Delete once upstream web shim handles both methods and upstream.lock moves past it.
+
+diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
+index e3db9f08e4..eb209cf8e4 100644
+--- a/apps/host/src/web-shim.test.mjs
++++ b/apps/host/src/web-shim.test.mjs
+@@ -756,3 +756,12 @@ test('custom provider management and discovery routes reach Host service and del
+   assert.deepEqual(JSON.parse(JSON.stringify(received)), [{}]);
+   b.close();
+ });
++
++test('startup splash hooks return synchronous null org splash and omit desktop-only host migration observer', async () => {
++  const b = browser(() => ({}));
++  assert.equal(b.api.authGetOrgSplashSync(), null);
++  assert.equal(b.api.localDb.migration.observeHost, undefined);
++  assert.equal(await b.api.cindyMediaStorage.reportDraftUrls([]), undefined);
++  assert.equal(await b.api.mainConfirmation.notifyReady(), undefined);
++  b.close();
++});
+diff --git a/apps/web/shim.js b/apps/web/shim.js
+index f0147f93de..576e5ddc57 100644
+--- a/apps/web/shim.js
++++ b/apps/web/shim.js
+@@ -693,6 +693,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     },
+     'localThemes.listSync': () => STATIC.localThemes,
+     'authHasPersistedSessionHintSync': () => Boolean(boot.auth?.user),
++    'authGetOrgSplashSync': () => null,
+     'appearanceSettings.getSync': () => settingsMirror.appearance,
+     'appearanceSettings.get': () => Promise.resolve({ value: settingsMirror.appearance, overrides: {} }),
+     'appearanceSettings.setPatch': async (args) => {
+@@ -925,6 +926,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'remoteSsh.listHosts': () => [],
+     'localDb.maintenance.getLastResult': () => null,
+     'localDb.maintenance.chooseBackupDirectory': () => ({ canceled: true }),
++    'cindyMediaStorage.reportDraftUrls': () => undefined,
++    'mainConfirmation.notifyReady': () => undefined,
+     'localDb.maintenance.scan': () => ({ sessions: 0, messages: 0, estimatedBytes: 0 }),
+     'localDb.maintenance.schedule': () => unsupported('localDb.maintenance.schedule'),
+     'localDb.maintenance.openLastBackupDirectory': () => unsupported('localDb.maintenance.openLastBackupDirectory'),
+@@ -1280,6 +1283,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     'appDisplayVersion': appVersion,
+     'appDisplayVersionDetail': `cindy-host (${appVersion})`,
+     'preferredSystemLocale': 'zh-CN',
++    'localDb.migration.observeHost': undefined,
+   });
+ 
+   const nodeCache = new Map();
