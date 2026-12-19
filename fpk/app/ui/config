@@ -21,6 +21,24 @@
       "url": "/app/cindy/",
       "allUsers": false,
       "control": { "accessPerm": "readonly" }
+    },
+    "cindy.handoff": {
+      "title": "交给 Cindy",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/cindy",
+      "gatewaySocket": "app.sock",
+      "url": "/app/cindy/_fnos/handoff",
+      "allUsers": false,
+      "control": { "accessPerm": "readonly" },
+      "noDisplay": true,
+      "fileTypes": [
+        "txt", "md", "markdown", "pdf", "docx", "xlsx", "pptx",
+        "json", "yaml", "yml", "toml", "csv", "tsv", "log", "xml",
+        "html", "css", "js", "mjs", "ts", "tsx", "py", "sh", "sql",
+        "png", "jpg", "jpeg", "webp", "svg", "zip", "tar", "gz"
+      ]
     }
   }
 }

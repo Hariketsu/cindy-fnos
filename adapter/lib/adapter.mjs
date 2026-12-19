@@ -1,9 +1,11 @@
 // fnOS gateway (Unix socket, /app/cindy/...) -> Cindy Host (loopback HTTP).
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { matchRoute } from './routes.mjs';
 import { readBrandImage } from './brand.mjs';
+import { handoffPage } from './handoff.mjs';
 import { createLogin } from './login.mjs';
 import { FORBIDDEN_PAGE, UNAVAILABLE_PAGE, loginPage } from './pages.mjs';
 import { createUpstream } from './upstream.mjs';
@@ -19,7 +21,16 @@ const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'te'
 const CLIENT_DROP = new Set([...HOP_BY_HOP, 'host', 'origin', 'cookie', 'authorization',
   'x-cindy-host-instance', 'forwarded', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-real-ip']);
 const FRAME_HEADERS = { 'x-frame-options': 'SAMEORIGIN' };
-const FRAME_ANCESTORS = "frame-ancestors 'self'";
+const BASE_CSP = "default-src 'none'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
+// The Host boot script and injected base run inline without a nonce. Only the
+// Renderer needs this exception. Vite modules and the bridge load from self.
+const RENDERER_CSP = [
+  BASE_CSP, "script-src 'self' 'unsafe-inline'", "script-src-attr 'none'", "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https:", "font-src 'self' data:", "media-src 'self' data: blob:",
+  "worker-src 'self' blob:", "frame-src 'self' blob:", "connect-src 'self'",
+].join('; ');
+// Worker scripts use their own response policy for imports and fetches.
+const RESOURCE_CSP = `${BASE_CSP}; script-src 'self'; connect-src 'self'; worker-src 'self' blob:`;
 const MAX_BUFFERED = 8 * 1024 * 1024;
 
 export function normalizePrefix(prefix = '/app/cindy') {
@@ -91,7 +102,7 @@ function sendBody(res, status, contentType, body, extra = {}) {
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store',
     'x-content-type-options': 'nosniff',
-    'content-security-policy': FRAME_ANCESTORS,
+    'content-security-policy': BASE_CSP,
     ...FRAME_HEADERS,
     ...extra,
   });
@@ -99,8 +110,19 @@ function sendBody(res, status, contentType, body, extra = {}) {
 }
 
 const sendJson = (res, status, value) => sendBody(res, status, 'application/json; charset=utf-8', JSON.stringify(value));
-const sendHtml = (res, status, html, extra) => sendBody(res, status, 'text/html; charset=utf-8', html, extra);
 const redirect = (res, location) => sendBody(res, 302, 'text/plain; charset=utf-8', '', { location });
+
+// Adapter templates have one style block and at most one script. Only authorize
+// those blocks, without allowing arbitrary inline markup or same-origin scripts.
+function sendHtml(res, status, html, extra) {
+  const nonce = randomBytes(16).toString('base64');
+  const script = html.includes('<script>') ? `'nonce-${nonce}'` : "'none'";
+  const body = html.replace('<style>', `<style nonce="${nonce}">`).replace('<script>', `<script nonce="${nonce}">`);
+  sendBody(res, status, 'text/html; charset=utf-8', body, {
+    ...extra,
+    'content-security-policy': `${BASE_CSP}; script-src ${script}; style-src 'nonce-${nonce}'; img-src 'self'; connect-src 'self'`,
+  });
+}
 
 function sendUnavailable(req, res) {
   if (wantsHtml(req)) sendHtml(res, 503, UNAVAILABLE_PAGE, { 'retry-after': '5' });
@@ -220,16 +242,18 @@ export function createAdapter(config) {
     sendJson(res, 404, { error: 'not_found' });
   }
 
-  function responseHeaders(upRes, endpoint) {
+  function responseHeaders(upRes, endpoint, renderer = false) {
     const named = connectionTokens(upRes.headers);
     const out = {};
     for (const [name, value] of Object.entries(upRes.headers)) {
       if (HOP_BY_HOP.has(name) || named.has(name) || name === 'set-cookie' || name === 'x-frame-options') continue;
       out[name] = value;
     }
-    const csp = String(out['content-security-policy'] ?? '').split(';').map(s => s.trim())
-      .filter(d => d && !/^frame-ancestors\b/i.test(d));
-    out['content-security-policy'] = [...csp, FRAME_ANCESTORS].join('; ');
+    // Keep Host policies independent: concatenating directives would let the
+    // browser ignore duplicates. Only framing is owned by the fnOS gateway.
+    const policies = String(out['content-security-policy'] ?? '').split(',').map(policy =>
+      policy.split(';').map(s => s.trim()).filter(d => d && !/^frame-ancestors\b/i.test(d)).join('; '));
+    out['content-security-policy'] = [renderer ? RENDERER_CSP : RESOURCE_CSP, ...policies.filter(Boolean)].join(', ');
     if (typeof out.location === 'string') out.location = rewriteLocation(out.location, endpoint);
     return { ...out, ...FRAME_HEADERS };
   }
@@ -321,10 +345,11 @@ export function createAdapter(config) {
   /** Small responses that may need rewriting: index.html and 503 host_stopping. */
   async function finishBuffered(req, res, route, upReq, upRes, endpoint) {
     const isHtml = /^text\/html\b/i.test(String(upRes.headers['content-type'] ?? ''));
-    const inject = route.kind === 'index' && req.method === 'GET' && upRes.statusCode === 200
-      && isHtml && (!upRes.headers['content-encoding'] || upRes.headers['content-encoding'] === 'identity');
+    const renderer = route.kind === 'index' && upRes.statusCode === 200 && isHtml;
+    const inject = renderer && req.method === 'GET'
+      && (!upRes.headers['content-encoding'] || upRes.headers['content-encoding'] === 'identity');
     if (!inject && upRes.statusCode !== 503) {
-      res.writeHead(upRes.statusCode, upRes.statusMessage, responseHeaders(upRes, endpoint));
+      res.writeHead(upRes.statusCode, upRes.statusMessage, responseHeaders(upRes, endpoint, renderer));
       upRes.pipe(res);
       return;
     }
@@ -337,7 +362,7 @@ export function createAdapter(config) {
       if (stopping) { sendUnavailable(req, res); return; }
     }
     if (inject) body = Buffer.from(injectIndex(body.toString('utf8'), prefix, extraScripts), 'utf8');
-    const headers = responseHeaders(upRes, endpoint);
+    const headers = responseHeaders(upRes, endpoint, renderer);
     delete headers['content-length'];
     res.writeHead(upRes.statusCode, upRes.statusMessage, { ...headers, 'content-length': body.length });
     res.end(req.method === 'HEAD' ? undefined : body);
@@ -380,6 +405,11 @@ export function createAdapter(config) {
       } else {
         sendJson(res, 404, { error: 'not_found' });
       }
+      return;
+    }
+    if (pathname === '/_fnos/handoff' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const { status, html } = await handoffPage(prefix, url.searchParams.getAll('path'), config.pathLabelResolver);
+      sendHtml(res, status, html);
       return;
     }
     if (pathname === '/_fnos/login' || pathname.startsWith('/_fnos/login/')) { await handleLogin(req, res, pathname, url.searchParams); return; }
