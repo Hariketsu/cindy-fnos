@@ -1,10 +1,10 @@
-# Local patch 0004 (rebased to upstream v0.1.192 / 1387bd356f)
+# Local patch 0004 (rebased to upstream v0.1.214 / e02595f002)
 # Upstream issue: https://github.com/makecindy/cindy/issues/10614 (gate #21420)
 # Upstream PR:    https://github.com/makecindy/cindy/pull/11047
 # Removal:        Delete once #11047 is merged and upstream.lock moves past it.
 
 diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
-index 3d8663e0a0..2fa702b121 100644
+index 6a8a4208d3..855b966b3f 100644
 --- a/apps/host/src/web-shim.test.mjs
 +++ b/apps/host/src/web-shim.test.mjs
 @@ -31,7 +31,7 @@ function browser(respond = () => ({}), script = source, openEvents = (_url, { si
@@ -51,7 +51,7 @@ index 3d8663e0a0..2fa702b121 100644
    const b = browser(() => ({ granted: true, handled: true }));
    await b.api.ghosts.resolveInstallConsent('group-request', true);
 diff --git a/apps/web/shim.js b/apps/web/shim.js
-index 18d132e3ec..f3daf557b4 100644
+index b78c139a71..46399ec684 100644
 --- a/apps/web/shim.js
 +++ b/apps/web/shim.js
 @@ -65,6 +65,16 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
@@ -71,7 +71,7 @@ index 18d132e3ec..f3daf557b4 100644
    const boot = window.__cindyBoot ?? {};
    installAnalyticsRegionGuard({
      target: window,
-@@ -110,7 +120,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -224,7 +234,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
  
    async function requestHost(path, args, method = 'POST', signal) {
      const headers = { 'content-type': 'application/json' };
@@ -80,7 +80,7 @@ index 18d132e3ec..f3daf557b4 100644
        method,
        signal,
        headers,
-@@ -282,7 +292,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -399,7 +409,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
          agentKind: createOpts?.agentKind ?? 'claude-code',
        };
        const headers = { 'content-type': 'application/json' };
@@ -89,7 +89,7 @@ index 18d132e3ec..f3daf557b4 100644
          method: 'POST',
          headers,
          body: JSON.stringify(body),
-@@ -652,7 +662,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -772,7 +782,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'authSwitchAccount': () => unsupported('authSwitchAccount'),
      'authBeginAddAccount': () => ({ success: false, code: 'NOT_SUPPORTED', state: null }),
      'authCancelAddAccount': () => undefined,
@@ -98,7 +98,7 @@ index 18d132e3ec..f3daf557b4 100644
      'authGetAccountDeletionAvailability': () => ({ success: true, value: { available: false, reason: 'not_supported' } }),
      'authRequestAccountDeletionChallenge': () => ({ success: false, code: 'NOT_SUPPORTED' }),
      'authConfirmAccountDeletion': () => ({ success: false, code: 'NOT_SUPPORTED' }),
-@@ -919,7 +929,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -1040,7 +1050,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      if (eventConnection) return;
      eventConnection = startHostEventStream({
        confirmations: true,

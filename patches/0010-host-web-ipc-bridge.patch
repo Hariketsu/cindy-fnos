@@ -1,14 +1,14 @@
-# Local patch 0010 (Host Web IPC bridge for owner-scoped non-native operations & SSE owner filtering)
-# Upstream issue: TBD (expose 168 non-native Host IPC bindings to authenticated browser sessions via
+# Local patch 0010 (adapted to upstream v0.1.214 / e02595f002; Host Web IPC bridge for 172 owner-scoped operations)
+# Upstream issue: TBD (expose 172 non-native Host IPC bindings to authenticated browser sessions via
 #                 POST /api/web-ipc with runtime epoch, owner stamp, schema validation, hold refusal,
-#                 and owner-scoped Web SSE forwarding; also unpack patch.deleteTarget in /api/sessions/update)
+#                 runHostRequest hold fencing, owner-scoped Web SSE forwarding, and patch.deleteTarget unpacking)
 # Removal:        Delete once upstream Host serves these operations to Web clients and upstream.lock moves past it.
 
 diff --git a/apps/host/src/main.ts b/apps/host/src/main.ts
-index 0a631f3de9..fbb427b030 100644
+index d2592709d2..c36f659934 100644
 --- a/apps/host/src/main.ts
 +++ b/apps/host/src/main.ts
-@@ -298,6 +298,7 @@ import { SKILLHUB_LOCAL_STATE_CHANGED, SKILLHUB_PUBLISH_PROGRESS } from '@cindy/
+@@ -336,6 +336,7 @@ import { SKILLHUB_LOCAL_STATE_CHANGED, SKILLHUB_PUBLISH_PROGRESS } from '@cindy/
  import type { HostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry';
  import { deriveSkillhubIdentityPolicy } from '../../desktop/src/shared/skillhubIdentityPolicy.js';
  import { createSkillhubHostIpcRoute } from './skills/skillhub-ipc-route.js';
@@ -16,10 +16,10 @@ index 0a631f3de9..fbb427b030 100644
  import { createSkillhubMarketFetcher } from './skills/skillhub-ipc-service.js';
  import { createHostGoalDefaults, createHostGoalRuntime, startupResumeGoalPorts } from './agent/goal-runtime.js';
  import { BUILTIN_API_KEY_SILENT_CHANNELS } from './ipc-bindings/builtin-api-key.js';
-@@ -3901,12 +3902,9 @@ function resumeCompanionInvitations(): void {
-   void recoverHostCompanionInvitations(profileDir, hostAssemblyContext.companionProfile).catch(error =>
-     companionLog.warn('companion invitation recovery postponed', { error: error instanceof Error ? error.name : typeof error }));
- }
+@@ -4579,12 +4580,9 @@ const webProviders = createHostWebProviderInvoker({
+ });
+ const resumeCompanionInvitations = createHostCompanionRecovery({ profileDir, profile: () => hostAssemblyContext.companionProfile, servicePath,
+   im: hostRegionalIm, isReady: () => runtime.state === 'ready' && account.authenticated && !authClosed && !hostWriteRefusal() });
 -const ipcRoute = createSkillhubHostIpcRoute({
 -  deletionReplies: true,
 -  instanceId,
@@ -32,7 +32,7 @@ index 0a631f3de9..fbb427b030 100644
      getBuiltinApiKeyPresence: () => providerConfig?.hasBuiltinApiKey,
      builtinApiKeyWrites: {
        ...taskWriteAdmission,
-@@ -4134,7 +4132,20 @@ const ipcRoute = createSkillhubHostIpcRoute({
+@@ -4791,7 +4789,20 @@ const ipcRoute = createSkillhubHostIpcRoute({
        : Promise.resolve(),
      getGhostSetupInteractionBridge: () => plugins?.authorization.bridge ?? null,
      getWorkerPermissionSeed: () => orca,
@@ -54,7 +54,7 @@ index 0a631f3de9..fbb427b030 100644
    readOwnerStamp: getActiveDataOwnerPushStamp,
    isOwnerBoundaryPending: isAppSessionBoundaryPending,
    allowOwnerDrainSettlement: () => nativeSkillDraining?.('owner') ?? false,
-@@ -4225,7 +4236,7 @@ const serverDeps = {
+@@ -4883,7 +4894,7 @@ const serverDeps = {
    relaunchActivity: hostRelaunchActivity,
    pluginChromium: () => chromiumReadiness,
    legacyPluginApprovals: () => plugins?.legacyPluginApprovals() ?? null,
@@ -63,7 +63,7 @@ index 0a631f3de9..fbb427b030 100644
    requiresNativeOwnerEvent, workerChangeOwner,
    readSessionOwnerStamp,
    connectProjectSearch: projectSearch.connect,
-@@ -4283,6 +4294,7 @@ const serverDeps = {
+@@ -4941,6 +4952,7 @@ const serverDeps = {
      const profile = currentProfileSettings();
      const auth = projectAuthState();
      return {
@@ -72,15 +72,19 @@ index 0a631f3de9..fbb427b030 100644
        platform: process.platform,
        osRelease: os.release(),
 diff --git a/apps/host/src/server.mjs b/apps/host/src/server.mjs
-index 3a6ef92201..e634108a62 100644
+index 7e67b2c568..ec35b54b6e 100644
 --- a/apps/host/src/server.mjs
 +++ b/apps/host/src/server.mjs
-@@ -26,9 +26,26 @@ import { createWebAuth, isLoopbackRequest, CONNECT_PAGE, CONNECT_SCRIPT } from '
- import { buildWebShim } from './web-client-build.mjs';
- import { HOST_MIGRATION_PROGRESS as migration, SKILLHUB_LOCAL_STATE_CHANGED, SKILLHUB_PUBLISH_PROGRESS } from '@cindy/maker-shared/host-channel-contract';
- import { HOST_GIT_WATCH_STREAM_HEADER, HOST_IPC_CALLER_DOCUMENT_HEADER, HOST_IPC_DOCUMENT_POLICY, HOST_IPC_MANIFEST_PATH, HOST_IPC_PATH_PREFIX, HOST_STARTUP_RESUME_CAPABILITY, hostIpcPath, isCompanionCloudChannel, isHostGhostMirrorPush } from '@cindy/maker-shared/host-ipc-registry';
+@@ -55,13 +55,30 @@ import {
+   isHostGhostMirrorPush,
+   validateCaptureTrafficStreams,
+ } from '@cindy/maker-shared/host-ipc-registry';
 -import { PROFILE_UPDATE_CHANNEL, PROFILE_UPDATE_BODY_LIMIT } from '@cindy/maker-shared/host-ipc-registry';
 +import { matchesHostIpcOwnerStamp, PROFILE_UPDATE_CHANNEL, PROFILE_UPDATE_BODY_LIMIT } from '@cindy/maker-shared/host-ipc-registry';
+ import { desktopUploadLimit } from './assembly/appearanceUpload.ts';
+ import { readControlStopIntent } from './agent/hostStopCore.ts';
+ import { runHostRequest } from './agent/profile-hold.ts';
+ import { webRosterEvent } from './plugins/web-roster.ts';
  
  const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' };
 +const WEB_IPC_BODY_LIMIT = 64 * 1024;
@@ -103,7 +107,7 @@ index 3a6ef92201..e634108a62 100644
  const HOST_PROMPT_BUFFER_BYTES = 1024 * 1024;
  const HOST_SERVER_KEEP_ALIVE_TIMEOUT_MS = 65_000;
  const HOST_SERVER_HEADERS_TIMEOUT_MS = 70_000;
-@@ -171,6 +188,58 @@ function wallpaperWriter(response, stream, owner) {
+@@ -367,6 +384,58 @@ function marketInstallProgressWriter(response, stream, owner) {
    };
  }
  
@@ -161,8 +165,8 @@ index 3a6ef92201..e634108a62 100644
 +
  export function createHostServer(input) {
    const deps = { ...input, webAuth: input.webAuth ?? createWebAuth() };
-   const service = input.service ?? createHostService(deps);
-@@ -243,8 +312,9 @@ export function createHostServer(input) {
+   const readNativeWindowKey = () => (typeof deps.nativeWindowPublicKey === 'function'
+@@ -491,8 +560,9 @@ export function createHostServer(input) {
        response.setHeader('x-content-type-options', 'nosniff');
        response.setHeader('x-frame-options', 'DENY');
        if (!isLoopbackRequest(request)) { send(response, 403, { error: 'origin_not_allowed' }); return; }
@@ -173,7 +177,7 @@ index 3a6ef92201..e634108a62 100644
          if (!isAuthorized(request.headers.authorization, deps.token)) { send(response, 401, { error: 'unauthorized' }); return; }
          if (!deps.instanceId || expectedInstance !== deps.instanceId) {
            send(response, 409, { error: 'host_instance_changed' }); return;
-@@ -364,7 +434,7 @@ export function createHostServer(input) {
+@@ -613,7 +683,7 @@ export function createHostServer(input) {
        const signedOutEvents = request.method === 'GET' && url.pathname === '/events' && !isTrustedNativeClient()
          && deps.isOwnerReady?.() === false && deps.isCleanlySignedOutIdle?.() === true;
        if (ownerRequest) {
@@ -182,7 +186,7 @@ index 3a6ef92201..e634108a62 100644
            if (request.method === 'POST' && url.pathname.startsWith('/api/relaunch/')) {
              if (!isWebAuthorized(request, deps)) { send(response, 401, { error: 'unauthorized' }); return; }
              if (!isTrustedNativeClient()) {
-@@ -584,7 +654,12 @@ export function createHostServer(input) {
+@@ -875,7 +945,12 @@ export function createHostServer(input) {
  
        if (request.method === 'POST' && url.pathname.startsWith('/api/')) {
          if (!isWebAuthorized(request, deps)) {
@@ -196,7 +200,7 @@ index 3a6ef92201..e634108a62 100644
          }
          const skillEdit = url.pathname === hostIpcPath('skillhub:write-file') && isTrustedNativeClient();
          const sshTaskRequest = deps.sshTaskPort && isTrustedNativeClient()
-@@ -822,7 +897,8 @@ export function createHostServer(input) {
+@@ -1156,7 +1231,8 @@ export function createHostServer(input) {
              response.end();
              return;
            }
@@ -207,10 +211,10 @@ index 3a6ef92201..e634108a62 100644
                : webOwnerAtSubscribe?.dataOwnerId !== owner?.dataOwnerId
                  || webOwnerAtSubscribe?.ownerGeneration !== owner?.ownerGeneration)));
 diff --git a/apps/host/src/service.mjs b/apps/host/src/service.mjs
-index 521ae361f9..2801e5480c 100644
+index cb62b5b1b6..9b77c22276 100644
 --- a/apps/host/src/service.mjs
 +++ b/apps/host/src/service.mjs
-@@ -240,7 +240,8 @@ export function createHostService(deps) {
+@@ -255,7 +255,8 @@ function createServiceInvoke(deps) {
          return { status: 200, body: await deps.me() };
      }
      if (url.pathname === '/api/auth/state') {
@@ -220,7 +224,7 @@ index 521ae361f9..2801e5480c 100644
      }
      if (url.pathname === '/api/auth/refresh') {
          return { status: 200, body: await (deps.refreshAuth ? deps.refreshAuth() : { ok: true }) };
-@@ -282,7 +283,14 @@ export function createHostService(deps) {
+@@ -297,7 +298,14 @@ function createServiceInvoke(deps) {
          return { status: 201, body: await deps.createSession(body) };
      }
      if (url.pathname === '/api/sessions/update') {
@@ -238,10 +242,10 @@ index 521ae361f9..2801e5480c 100644
        const result = body.options !== undefined
 diff --git a/apps/host/src/web-ipc-operations.ts b/apps/host/src/web-ipc-operations.ts
 new file mode 100644
-index 0000000000..706853421a
+index 0000000000..cc5866070d
 --- /dev/null
 +++ b/apps/host/src/web-ipc-operations.ts
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,183 @@
 +export const WEB_IPC_OPERATIONS = Object.freeze({
 +  'billing.getBalance': 'billing:get-balance',
 +  'billing.getCreditUsage': 'billing:get-credit-usage',
@@ -321,11 +325,17 @@ index 0000000000..706853421a
 +  'maker.chatEmbeddingSet': 'maker:chat-embedding:set',
 +  'maker.chatEmbeddingReset': 'maker:chat-embedding:reset',
 +
++  'builtinApiKeyHas': 'builtin-api-key-has',
++  'builtinApiKeyStore': 'builtin-api-key-store',
++  'builtinApiKeyRemove': 'builtin-api-key-remove',
 +  'maker.setProviderOrder': 'maker:provider:order:set',
 +  'maker.setProviderPresentation': 'maker:provider:presentation:set',
 +  'maker.setModelDisable': 'maker:model-disable:set',
 +  'maker.syncModelVisibility': 'maker:model-visibility:sync',
 +  'maker.setModelReasoningOverride': 'maker:model-reasoning:set',
++  'maker.getModelPriceOverride': 'maker:model-price-override:get',
++  'maker.setModelPriceOverride': 'maker:model-price-override:set',
++  'maker.resetModelPriceOverride': 'maker:model-price-override:reset',
 +  'maker.getModelContextLimit': 'maker:model-context-limit:get',
 +  'maker.setModelContextLimit': 'maker:model-context-limit:set',
 +  'maker.resetModelContextLimit': 'maker:model-context-limit:reset',
@@ -382,8 +392,6 @@ index 0000000000..706853421a
 +  'maker.agent.getBinaryVersion': 'maker:agent:binary-version',
 +  'maker.piKernel.getState': 'maker:agent:pi-kernel-state',
 +
-+  'localDb.bots.list': 'local-db:bots:list',
-+  'localDb.bots.get': 'local-db:bots:get',
 +  'localDb.bots.create': 'local-db:bots:create',
 +  'localDb.bots.createCanonicalSession': 'local-db:bots:create-canonical-session',
 +  'localDb.bots.ownsProject': 'local-db:bots:owns-project',
@@ -423,17 +431,17 @@ index 0000000000..706853421a
 +});
 diff --git a/apps/host/src/web-ipc-route.test.ts b/apps/host/src/web-ipc-route.test.ts
 new file mode 100644
-index 0000000000..ab58e88a5d
+index 0000000000..8de0908144
 --- /dev/null
 +++ b/apps/host/src/web-ipc-route.test.ts
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,306 @@
 +import assert from 'node:assert/strict';
 +import { randomBytes } from 'node:crypto';
 +import { once } from 'node:events';
 +import test, { type TestContext } from 'node:test';
 +import { HOST_IPC_DOCUMENT_POLICY, HOST_IPC_ENTRIES, hostIpcPath, type HostIpcOwnerStamp } from '@cindy/maker-shared/host-ipc-registry';
 +import { createIpcError } from '../../desktop/src/shared/ipc-errors.js';
-+import { createHostWriteAdmission, type ProfileHold } from './agent/profile-hold.js';
++import { assertRequestCurrent, createHostWriteAdmission, markProfileHold, type ProfileHold } from './agent/profile-hold.js';
 +import { createEventHub } from './events.mjs';
 +import type { HostIpcBinding } from './ipc-bindings/index.js';
 +import { addHostIpcReplyCheck } from './ipc-reply-checks.js';
@@ -704,7 +712,7 @@ index 0000000000..ab58e88a5d
 +  const frames = data.split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
 +  assert.deepEqual(frames.filter(frame => frame.payload === 'public').map(frame => frame.channel), pushes);
 +  assert.deepEqual(frames.filter(frame => frame.domain === 'memory').map(frame => frame.value), [owner]);
-+  assert.ok(frames.some(frame => frame.event === 'replay' && frame.ownerStamp.ownerGeneration === owner.ownerGeneration));
++  assert.ok(frames.some(frame => frame.event === 'replay' && frame.ownerStamp === undefined));
 +  assert.ok(frames.some(frame => frame.payload === 'live'));
 +});
 +
@@ -721,9 +729,21 @@ index 0000000000..ab58e88a5d
 +    ['session', { title: 'title' }, undefined],
 +  ]);
 +});
++
++test('Web IPC runs bindings inside runHostRequest so a mid-flight profile hold interrupts late writes', async () => {
++  const { route } = fixture(async () => {
++    markProfileHold();
++    assertRequestCurrent();
++    return 7;
++  });
++  const reply = await route.handle(request);
++  assert.equal(reply.status, 409);
++  assert.equal(reply.body.error, 'PRECONDITION_FAILED');
++  assert.match(String(reply.body.message), /Profile ownership changed/);
++});
 diff --git a/apps/host/src/web-ipc-route.ts b/apps/host/src/web-ipc-route.ts
 new file mode 100644
-index 0000000000..8a400664e0
+index 0000000000..1c5ba0d769
 --- /dev/null
 +++ b/apps/host/src/web-ipc-route.ts
 @@ -0,0 +1,177 @@
@@ -736,7 +756,7 @@ index 0000000000..8a400664e0
 +} from '@cindy/maker-shared/host-ipc-registry';
 +import { isNativeImBindingChannel } from '../../desktop/src/shared/imClientControl.js';
 +import { isModelPageChannel } from '../../desktop/src/shared/officialModelPaging.js';
-+import type { ProfileHold } from './agent/profile-hold.js';
++import { runHostRequest, type ProfileHold } from './agent/profile-hold.js';
 +import type { HostIpcBinding, HostIpcHandlerContext } from './ipc-bindings/index.js';
 +import { getHostIpcReplyChecks } from './ipc-reply-checks.js';
 +import { HostIpcOwnerScopeChangedError, parseTypedError, typedErrorStatus } from './typed-error.mjs';
@@ -883,7 +903,7 @@ index 0000000000..8a400664e0
 +      if (hostIpcAccessForArgs(entry, args) !== 'read') deps.assertWritable();
 +      const scope = deps.captureReplyScope(entry.channel);
 +      if (scope) checks.push(scope);
-+      const result = await binding(args, ctx);
++      const result = await runHostRequest(() => binding(args, ctx));
 +      reply = checkHostIpcValue(entry.result, result, 'result') ? internal()
 +        : { status: 200, body: result === undefined ? {} : { result } };
 +    } catch (error) { reply = handlerFailure(error); }
@@ -905,7 +925,7 @@ index 0000000000..8a400664e0
 +  return { refusal, handle };
 +}
 diff --git a/scripts/__tests__/host-server-hold-classification.test.mjs b/scripts/__tests__/host-server-hold-classification.test.mjs
-index 76efd57a19..3d64cc92ba 100644
+index deaace1794..7f02f9f0d4 100644
 --- a/scripts/__tests__/host-server-hold-classification.test.mjs
 +++ b/scripts/__tests__/host-server-hold-classification.test.mjs
 @@ -22,6 +22,7 @@ test('every path server.mjs answers itself is classified for a desktop hold', ()

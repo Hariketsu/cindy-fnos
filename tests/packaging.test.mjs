@@ -168,7 +168,7 @@ test('offline FPK without an SDK warns and retains the bridge fallback', t => {
 });
 
 for (const [source, locked, override, expected] of [
-  ['the pinned version', undefined, undefined, '0.1.192'],
+  ['the pinned version', undefined, undefined, '0.1.214'],
   ['an updated lock', '1.2.3', undefined, '1.2.3'],
   ['an explicit override', '1.2.3', '1.2.4-rc_1.a-b', '1.2.4-rc_1.a-b'],
 ]) {

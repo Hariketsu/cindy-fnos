@@ -1,36 +1,19 @@
-# Local patch 0009 (Linux O_PATH fallback for execute-only ancestor directories)
-# Upstream issue: TBD (openMaintenanceDirectory opens every ancestor from / with
-#                 O_RDONLY | O_NOFOLLOW | O_DIRECTORY, failing with EACCES on Linux
-#                 execute-only ancestors such as fnOS /vol1 (mode 0000, root:root)
-#                 and causing openOwnerDatabase -> HOST_DATABASE_UNAVAILABLE)
-# Removal:        Delete once upstream accepts O_PATH fallback for intermediate
-#                 ancestor segments in maintenanceDirectory.ts and upstream.lock
-#                 moves past it.
+# Local patch 0009 (rebased to upstream v0.1.214 / e02595f002; Linux O_PATH fallback for execute-only ancestor directories)
+# Upstream issue: TBD (openMaintenanceDirectory opens every ancestor from / with O_RDONLY | O_NOFOLLOW | O_DIRECTORY,
+#                 failing with EACCES on Linux execute-only ancestors such as fnOS /vol1 mode 0000 root:root)
+# Removal:        Delete once upstream accepts O_PATH fallback for intermediate ancestor segments in
+#                 maintenanceDirectory.ts and upstream.lock moves past it.
 
 diff --git a/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts b/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
-new file mode 100644
-index 0000000000..f591bffb53
---- /dev/null
+index c08ee6c0d3..ef2a2161ad 100644
+--- a/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
 +++ b/apps/desktop/src/main/utils/__tests__/maintenanceDirectory.test.ts
-@@ -0,0 +1,103 @@
-+import fs from 'node:fs';
-+import os from 'node:os';
-+import path from 'node:path';
-+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-+import { openMaintenanceDirectory } from '../maintenanceDirectory.js';
+@@ -361,3 +361,98 @@ it('rejects forward-slash, backslash, and UNC traversal segments under an approv
+     platformSpy.mockRestore();
+   }
+ });
 +
 +const LINUX_O_PATH = (fs.constants as Record<string, number>).O_PATH ?? 0o10000000;
-+
-+let scratch: string;
-+
-+beforeEach(() => {
-+  scratch = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'maintenance-dir-test-')));
-+});
-+
-+afterEach(() => {
-+  vi.restoreAllMocks();
-+  fs.rmSync(scratch, { recursive: true, force: true });
-+});
 +
 +it.runIf(process.platform === 'linux')('falls back to O_PATH on Linux when an ancestor directory rejects O_RDONLY with EACCES', () => {
 +  const ancestor = path.join(scratch, 'vol1');
@@ -41,7 +24,7 @@ index 0000000000..f591bffb53
 +
 +  const realOpenSync = fs.openSync.bind(fs);
 +  const ancestorOpenFlags: number[] = [];
-+  vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
++  const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
 +    const targetPath = String(target);
 +    const numericFlags = typeof flags === 'number' ? flags : 0;
 +    if (path.basename(targetPath) === 'vol1' && (numericFlags & fs.constants.O_DIRECTORY) !== 0) {
@@ -54,18 +37,22 @@ index 0000000000..f591bffb53
 +    return realOpenSync(target, flags, mode);
 +  });
 +
-+  const pinned = openMaintenanceDirectory(leaf);
 +  try {
-+    expect(pinned.identity).toBe(`${leafStat.dev}:${leafStat.ino}`);
-+    expect(fs.readdirSync(pinned.path)).toEqual([]);
-+    expect(ancestorOpenFlags).toHaveLength(2);
-+    expect(ancestorOpenFlags[0] & LINUX_O_PATH).toBe(0);
-+    expect(ancestorOpenFlags[1] & LINUX_O_PATH).toBe(LINUX_O_PATH);
-+    expect(ancestorOpenFlags[1] & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
-+    expect(ancestorOpenFlags[1] & fs.constants.O_DIRECTORY).toBe(fs.constants.O_DIRECTORY);
-+    expect(ancestorStat.isDirectory()).toBe(true);
++    const pinned = openMaintenanceDirectory(leaf);
++    try {
++      expect(pinned.identity).toBe(`${leafStat.dev}:${leafStat.ino}`);
++      expect(fs.readdirSync(pinned.path)).toEqual([]);
++      expect(ancestorOpenFlags).toHaveLength(2);
++      expect(ancestorOpenFlags[0] & LINUX_O_PATH).toBe(0);
++      expect(ancestorOpenFlags[1] & LINUX_O_PATH).toBe(LINUX_O_PATH);
++      expect(ancestorOpenFlags[1] & fs.constants.O_NOFOLLOW).toBe(fs.constants.O_NOFOLLOW);
++      expect(ancestorOpenFlags[1] & fs.constants.O_DIRECTORY).toBe(fs.constants.O_DIRECTORY);
++      expect(ancestorStat.isDirectory()).toBe(true);
++    } finally {
++      pinned.close();
++    }
 +  } finally {
-+    pinned.close();
++    openSpy.mockRestore();
 +  }
 +});
 +
@@ -76,7 +63,7 @@ index 0000000000..f591bffb53
 +
 +  const realOpenSync = fs.openSync.bind(fs);
 +  const leafOpenFlags: number[] = [];
-+  vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
++  const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((target, flags, mode) => {
 +    const targetPath = String(target);
 +    const numericFlags = typeof flags === 'number' ? flags : 0;
 +    if (path.basename(targetPath) === 'profile' && (numericFlags & fs.constants.O_DIRECTORY) !== 0) {
@@ -87,9 +74,13 @@ index 0000000000..f591bffb53
 +    return realOpenSync(target, flags, mode);
 +  });
 +
-+  expect(() => openMaintenanceDirectory(leaf)).toThrow(/EACCES/);
-+  expect(leafOpenFlags).toHaveLength(1);
-+  expect(leafOpenFlags[0] & LINUX_O_PATH).toBe(0);
++  try {
++    expect(() => openMaintenanceDirectory(leaf)).toThrow(/EACCES/);
++    expect(leafOpenFlags).toHaveLength(1);
++    expect(leafOpenFlags[0] & LINUX_O_PATH).toBe(0);
++  } finally {
++    openSpy.mockRestore();
++  }
 +});
 +
 +it.runIf(process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() !== 0)(
@@ -117,10 +108,10 @@ index 0000000000..f591bffb53
 +  },
 +);
 diff --git a/apps/desktop/src/main/utils/maintenanceDirectory.ts b/apps/desktop/src/main/utils/maintenanceDirectory.ts
-index b4ee316284..589e82243b 100644
+index 4976926e05..82695c49a4 100644
 --- a/apps/desktop/src/main/utils/maintenanceDirectory.ts
 +++ b/apps/desktop/src/main/utils/maintenanceDirectory.ts
-@@ -15,6 +15,26 @@ interface DirectoryOptions {
+@@ -17,6 +17,26 @@ interface DirectoryOptions {
    expectedIdentity?: string;
  }
  
@@ -144,10 +135,10 @@ index b4ee316284..589e82243b 100644
 +  }
 +}
 +
- export function openMaintenanceDirectory(directory: string, options: DirectoryOptions = {}): MaintenanceDirectory {
-   const { createTail, parent, expectedIdentity } = options;
-   if (!path.isAbsolute(directory)) throw Error('Absolute directory required');
-@@ -46,7 +66,7 @@ export function openMaintenanceDirectory(directory: string, options: DirectoryOp
+ type ApprovedResolution = Extract<ApprovedUserDataRootResolution, { status: 'approved' }>;
+ interface ApprovedHandleState {
+   logicalPath: string;
+@@ -214,7 +234,7 @@ export function openMaintenanceDirectory(directory: string, options: DirectoryOp
        }
        if (!entry.isDirectory() || !entry.ino) throw Error('Directory is redirected');
        const flags = fs.constants.O_NOFOLLOW | fs.constants.O_DIRECTORY;

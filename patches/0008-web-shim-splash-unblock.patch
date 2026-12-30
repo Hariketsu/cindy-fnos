@@ -1,12 +1,11 @@
-# Local patch 0008 (fix upstream v0.1.192 web shim splash deadlock & device-status crashes)
-# Upstream issue: TBD (v0.1.192 apps/web/shim.js Proxy returns truthy rejected Promises for
-#                 authGetOrgSplashSync and localDb.migration.observeHost keeping SplashScreen
-#                 mounted forever, and omits deviceLink.getPeerLinks / getWolStatus so the
-#                 Devices & Status modal crashes on links.map / offlineTargets)
+# Local patch 0008 (adapted to upstream v0.1.214 / e02595f002; device-link peer/WoL & startup notification fallbacks)
+# Upstream issue: TBD (v0.1.214 fixed splash deadlock via #23227/#23873, but apps/web/shim.js still omits
+#                 deviceLink.getPeerLinks, deviceLink.getWolStatus, cindyMediaStorage.reportDraftUrls,
+#                 and mainConfirmation.notifyReady)
 # Removal:        Delete once upstream web shim handles these methods and upstream.lock moves past it.
 
 diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
-index e3db9f08e4..d195dd5402 100644
+index c6dd45879b..48f24f7ab4 100644
 --- a/apps/host/src/web-shim.test.mjs
 +++ b/apps/host/src/web-shim.test.mjs
 @@ -44,7 +44,7 @@ function browser(respond = () => ({}), script = source, openEvents = (_url, { si
@@ -18,7 +17,7 @@ index e3db9f08e4..d195dd5402 100644
  }
  
  test('browser-only task actions preserve synchronous paths and same-origin navigation', async () => {
-@@ -756,3 +756,31 @@ test('custom provider management and discovery routes reach Host service and del
+@@ -1372,3 +1372,30 @@ test('custom provider management and discovery routes reach Host service and del
    assert.deepEqual(JSON.parse(JSON.stringify(received)), [{}]);
    b.close();
  });
@@ -39,22 +38,21 @@ index e3db9f08e4..d195dd5402 100644
 +  });
 +});
 +
-+test('startup hooks distinguish synchronous splash values from asynchronous notifications', async () => {
++test('media draft reporting and confirmation readiness resolve asynchronously without RPC errors', async () => {
 +  const b = browser();
-+  assert.equal(b.api.authGetOrgSplashSync(), null);
-+  assert.equal(b.api.localDb.migration.observeHost, undefined);
 +  const report = b.api.cindyMediaStorage.reportDraftUrls([]);
 +  const ready = b.api.mainConfirmation.notifyReady();
 +  assert.ok(report instanceof b.Promise);
 +  assert.ok(ready instanceof b.Promise);
 +  assert.equal(await report, undefined);
 +  assert.equal(await ready, undefined);
++  assert.equal(b.window.__cindyRpcFailures?.length ?? 0, 0);
 +});
 diff --git a/apps/web/shim.js b/apps/web/shim.js
-index f0147f93de..6b53eff452 100644
+index d9f6789561..5eb2356d6b 100644
 --- a/apps/web/shim.js
 +++ b/apps/web/shim.js
-@@ -395,6 +395,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -465,6 +465,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      billingCatalog: Object.freeze({ products: Object.freeze([]), plans: Object.freeze([]) }),
      billingBalance: Object.freeze({ available: '0' }),
      deviceLinkDevices: Object.freeze({ devices: Object.freeze([]) }),
@@ -67,7 +65,7 @@ index f0147f93de..6b53eff452 100644
      remoteSshHosts: Object.freeze({ hosts: Object.freeze([]) }),
      usageHistory: Object.freeze({
        generatedAt: Date.now(),
-@@ -649,6 +655,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -723,6 +729,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'maker.schedule.listSidebarIndexRuns': () => STATIC.emptyList,
      'deviceLink.getState': () => STATIC.deviceLinkState,
      'deviceLink.listDevices': () => STATIC.deviceLinkDevices,
@@ -76,15 +74,7 @@ index f0147f93de..6b53eff452 100644
      'deviceLink.mirrorCache.getSessionList': () => STATIC.emptyList,
      'deviceLink.mirrorCache.putSessionList': () => undefined,
      'localDb.sessions.setPinnedCardSummaries': () => undefined,
-@@ -693,6 +701,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-     },
-     'localThemes.listSync': () => STATIC.localThemes,
-     'authHasPersistedSessionHintSync': () => Boolean(boot.auth?.user),
-+    'authGetOrgSplashSync': () => null,
-     'appearanceSettings.getSync': () => settingsMirror.appearance,
-     'appearanceSettings.get': () => Promise.resolve({ value: settingsMirror.appearance, overrides: {} }),
-     'appearanceSettings.setPatch': async (args) => {
-@@ -925,6 +934,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -1003,6 +1011,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'remoteSsh.listHosts': () => [],
      'localDb.maintenance.getLastResult': () => null,
      'localDb.maintenance.chooseBackupDirectory': () => ({ canceled: true }),
@@ -93,11 +83,3 @@ index f0147f93de..6b53eff452 100644
      'localDb.maintenance.scan': () => ({ sessions: 0, messages: 0, estimatedBytes: 0 }),
      'localDb.maintenance.schedule': () => unsupported('localDb.maintenance.schedule'),
      'localDb.maintenance.openLastBackupDirectory': () => unsupported('localDb.maintenance.openLastBackupDirectory'),
-@@ -1280,6 +1291,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-     'appDisplayVersion': appVersion,
-     'appDisplayVersionDetail': `cindy-host (${appVersion})`,
-     'preferredSystemLocale': 'zh-CN',
-+    'localDb.migration.observeHost': undefined,
-   });
- 
-   const nodeCache = new Map();

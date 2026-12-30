@@ -1,8 +1,235 @@
-# Local patch 0007 (adapted to upstream v0.1.192 / 1387bd356f)
+# Local patch 0007 (adapted to upstream v0.1.214 / e02595f002; unblocks verified Host Web provider features)
 # Upstream issue: https://github.com/makecindy/cindy/issues/10644 (gate #21653)
 # Upstream PR:    https://github.com/makecindy/cindy/pull/11050
 # Removal:        Delete once Host Web custom provider management lands upstream and upstream.lock moves past it.
 
+diff --git a/apps/desktop/src/renderer/components/settings/ProvidersSection.tsx b/apps/desktop/src/renderer/components/settings/ProvidersSection.tsx
+index be6b623d94..04b96a8b8c 100644
+--- a/apps/desktop/src/renderer/components/settings/ProvidersSection.tsx
++++ b/apps/desktop/src/renderer/components/settings/ProvidersSection.tsx
+@@ -1383,7 +1383,7 @@ function OpenAiHeader({
+           : t('settings.providers.openai.subtitle')
+       }
+       status={status}
+-      primaryAction={(connected ? can('disconnect') : can('setup') || (target.kind === 'local' && isHostWeb() && !(reconnectRequired && credentialScope === 'system-shared'))) ? primaryAction : undefined}
++      primaryAction={(connected ? can('disconnect') : (can('setup') || (target.kind === 'local' && isHostWeb())) && !(isHostWeb() && reconnectRequired && credentialScope === 'system-shared')) ? primaryAction : undefined}
+       provider={provider}
+       detail={recoveryDetail}
+     />
+@@ -1519,7 +1519,7 @@ function XaiHeader({
+     <DetailHeader
+       children={children}
+       detail={
+-        can('setup') && !connected && (!loggingIn || deviceLogin) ? (
++        can('setup') && !isHostWeb() && !connected && (!loggingIn || deviceLogin) ? (
+           deviceLogin ? (
+             <OAuthDeviceCodeCard deviceCode={deviceCode} />
+           ) : (
+@@ -1535,7 +1535,7 @@ function XaiHeader({
+         fallback: t('settings.providers.xai.subtitle'),
+       })}
+       status={status}
+-      primaryAction={(connected ? can('disconnect') : can('setup')) ? primaryAction : undefined}
++      primaryAction={!isHostWeb() && (connected ? can('disconnect') : can('setup')) ? primaryAction : undefined}
+       provider={provider}
+     />
+   );
+@@ -1677,7 +1677,7 @@ function GenericOAuthHeader({
+           disabled: busy,
+         };
+   const detail =
+-    !can('setup') ? undefined
++    !can('setup') || isHostWeb() ? undefined
+     : loggingIn && (deviceFlow || xaiDeviceLogin) ? (
+       <OAuthDeviceCodeCard deviceCode={deviceCode} />
+     ) : loggingIn && browserUrl ? (
+@@ -1711,7 +1711,7 @@ function GenericOAuthHeader({
+             : t('settings.providers.genericOAuth.subtitle')
+       }
+       status={status}
+-      primaryAction={(connected && !reconnectRequired ? can('disconnect') : can('setup')) ? primaryAction : undefined}
++      primaryAction={!isHostWeb() && (connected && !reconnectRequired ? can('disconnect') : can('setup')) ? primaryAction : undefined}
+       editAction={
+         onEdit
+           ? {
+diff --git a/apps/desktop/src/renderer/components/settings/__tests__/providersPageCapabilities.test.tsx b/apps/desktop/src/renderer/components/settings/__tests__/providersPageCapabilities.test.tsx
+index 95877ed0c9..1abb50898b 100644
+--- a/apps/desktop/src/renderer/components/settings/__tests__/providersPageCapabilities.test.tsx
++++ b/apps/desktop/src/renderer/components/settings/__tests__/providersPageCapabilities.test.tsx
+@@ -465,11 +465,9 @@ describe('providers page capabilities', () => {
+     expect(reads['a provider with account usage']).toContain('useProviderAccountUsage');
+   });
+ 
+-  it('hides unsupported ordering, subscription reads, rail footer, share entry, and empty menus on standalone host web', async () => {
++  it('enables Host-backed custom provider and ordering features while keeping native-only features hidden on standalone host web', async () => {
+     (window as unknown as { __CINDY_HOST_WEB__?: boolean }).__CINDY_HOST_WEB__ = true;
+-    const setProviderOrder = vi.fn(async () => {
+-      throw new Error('HOST_CHANNEL_UNSUPPORTED: maker.setProviderOrder');
+-    });
++    const setProviderOrder = vi.fn(async () => undefined);
+     const subscriptionCommand = vi.fn(async () => {
+       throw new Error('HOST_CHANNEL_UNSUPPORTED: subscriptionAccounts.command');
+     });
+@@ -508,35 +506,30 @@ describe('providers page capabilities', () => {
+     await screen.findByTestId('provider-detail-scroll');
+     await Promise.resolve();
+ 
+-    expect(localProvidersPageSource.can('order')).toBe(false);
+-    expect(localProvidersPageSource.can('subscriptionAccounts')).toBe(false);
+-    expect(localProvidersPageSource.can('accountGroups')).toBe(false);
+-    expect(localProvidersPageSource.can('modelSettings')).toBe(true);
+-    expect(localProvidersPageSource.can('modelPanel')).toBe(true);
+-    expect(localProvidersPageSource.can('smartRouting')).toBe(true);
+-    expect(localProvidersPageSource.can('cindyAccess')).toBe(true);
+-    expect(localProvidersPageSource.can('pluginEngines')).toBe(true);
++    for (const enabled of [
++      'setup', 'remove', 'disconnect', 'order', 'rename', 'resetName', 'providerIcon', 'disable', 'pickerHide',
++      'modelSettings', 'modelPanel', 'smartRouting', 'cindyAccess', 'pluginEngines',
++    ] as const) {
++      expect(localProvidersPageSource.can(enabled)).toBe(true);
++    }
++    for (const blocked of [
++      'subscriptionAccounts', 'accountGroups', 'remoteAccess', 'refreshModels',
++      'byok', 'byokRefresh', 'fileImport', 'localAppImport', 'shareJoin', 'speechModels', 'localRuntimes',
++    ] as const) {
++      expect(localProvidersPageSource.can(blocked)).toBe(false);
++    }
+ 
+-    expect(setProviderOrder).not.toHaveBeenCalled();
+     expect(subscriptionCommand).not.toHaveBeenCalled();
+     expect(providerGroupCommand).not.toHaveBeenCalled();
+     expect(toast.error).not.toHaveBeenCalled();
+-    expect(document.querySelectorAll('.provider-order-handle')).toHaveLength(0);
+-    expect(screen.queryByText('settings.providers.order.hint')).toBeNull();
+-    expect(document.getElementById(providersSettings.addProvider.targetId)).toBeNull();
++    expect(document.getElementById(providersSettings.addProvider.targetId)).toBeTruthy();
+     expect(screen.queryByTestId('provider-share-paste-button')).toBeNull();
+     expect(screen.queryByTestId('subscription-accounts')).toBeNull();
+-    expect(document.querySelector('[data-provider-tasks-overflow-trigger]')).toBeNull();
+ 
+     const listedIds = Array.from(document.querySelectorAll('[data-listed-source]')).map((el) =>
+       el.getAttribute('data-listed-source'),
+     );
+     expect(listedIds).toEqual(['local:opencode-go', 'local:openai', `local:${MANAGED_OLLAMA_PROVIDER_ID}`]);
+-
+-    const opencodeRow = document.querySelector('[data-listed-source="local:opencode-go"] button');
+-    expect(opencodeRow).toBeTruthy();
+-    fireEvent.doubleClick(opencodeRow!);
+-    expect(screen.queryByRole('dialog')).toBeNull();
+   });
+ 
+   it('stops plugin-engine subscription polling and hides dead menu actions on standalone host web', async () => {
+@@ -583,11 +576,10 @@ describe('providers page capabilities', () => {
+ 
+     expect(screen.getByRole('button', { name: 'settings.providers.plugin.openPlugin' })).toBeTruthy();
+     expect(screen.queryByTestId('subscription-accounts')).toBeNull();
+-    expect(document.querySelector('[data-provider-tasks-overflow-trigger]')).toBeNull();
+     expect(subscriptionCommand).not.toHaveBeenCalled();
+   });
+ 
+-  it('keeps Codex login working on standalone host web while hiding broken disconnect, system-shared app recovery, and Cindy AI key rotation', async () => {
++  it('keeps Codex login and disconnect working on standalone host web while hiding system-shared app recovery and Cindy AI key rotation', async () => {
+     (window as unknown as { __CINDY_HOST_WEB__?: boolean }).__CINDY_HOST_WEB__ = true;
+     const triggerLogin = vi.fn(async () => 'authenticated' as const);
+     const disconnectedOpenAi = { ...openai, connected: false, removed: false } as ProviderView;
+@@ -645,7 +637,7 @@ describe('providers page capabilities', () => {
+     const connectedSource = testSource([openai], true, []);
+     connectedSource.can = localProvidersPageSource.can;
+     connectedSource.hooks.useCodexAuth = () => ({
+-      state: { kind: 'authenticated' },
++      state: { kind: 'authenticated', authSource: 'oauth' },
+       reconnectCredentialScope: undefined,
+       recoveryCheck: 'idle',
+       refresh: vi.fn(async () => undefined),
+@@ -663,7 +655,7 @@ describe('providers page capabilities', () => {
+       </MemoryRouter>,
+     );
+     await screen.findByTestId('provider-detail-scroll');
+-    expect(screen.queryByRole('button', { name: 'settings.providers.button.disconnect' })).toBeNull();
++    expect(screen.getByRole('button', { name: 'settings.providers.button.disconnect' })).toBeTruthy();
+ 
+     cleanup();
+     const xdSource = testSource([xd], true, []);
+@@ -757,11 +749,6 @@ describe('providers page capabilities', () => {
+     expect(document.querySelector('[data-provider-tasks-overflow-trigger]')).toBeTruthy();
+ 
+     setProviderOrder.mockClear();
+-    (window as unknown as { __CINDY_HOST_WEB__?: boolean }).__CINDY_HOST_WEB__ = true;
+-    fireEvent.keyDown(handles[0]!, { key: 'ArrowDown' });
+-    await Promise.resolve();
+-    expect(setProviderOrder).not.toHaveBeenCalled();
+-
+     cleanup();
+     const remoteSource: ProvidersPageSource = {
+       ...testSource([{ ...openai, connected: false, removed: false } as ProviderView], false, []),
+@@ -780,25 +767,17 @@ describe('providers page capabilities', () => {
+     expect(screen.queryByRole('button', { name: 'settings.providers.openai.connect' })).toBeNull();
+   });
+ 
+-  it('hides plugin-engine rename and model controls on standalone host web', async () => {
++  it('enables custom provider setup and model toggles on standalone host web', async () => {
+     (window as unknown as { __CINDY_HOST_WEB__?: boolean }).__CINDY_HOST_WEB__ = true;
+-    const demoEngine: PluginEngineView = {
+-      key: 'demo-engine',
+-      providerId: 'acp-plugin:demo-engine',
+-      ghostId: 'demo-ghost',
+-      harnessId: 'demo',
+-      name: 'Demo Engine',
+-      availability: { state: 'available' },
+-      models: [{ id: 'demo-pro', displayName: 'Demo Pro' }],
+-      permissionModes: [],
+-      defaultPermissionMode: 'default',
+-    };
+-    const source = testSource([openai], true, []);
++    const customProvider = {
++      id: 'cprov-demo', name: 'Demo Custom', source: 'user', agents: ['pi'], auth: { method: 'apiKey' },
++      routing: { pi: { upstream: 'https://demo.example.test/v1' } },
++      models: { pi: [{ id: 'demo-model', name: 'Demo Model' }] }, connected: true,
++    } as unknown as ProviderView;
++    const source = testSource([customProvider], true, []);
+     source.can = localProvidersPageSource.can;
+-    source.hooks.usePluginEngines = vi.fn(() => [demoEngine]);
+-
+     render(
+-      <MemoryRouter initialEntries={[`/settings?tab=providers&${PLUGIN_ENGINE_SETTINGS_PARAM}=demo-engine`]}>
++      <MemoryRouter initialEntries={['/settings?tab=providers&connect=cprov-demo']}>
+         <ModelSettingsSourceContext.Provider value={modelSettings([])}>
+           <ProvidersPageSourceProvider source={source}>
+             <ProvidersSection onRoutingChange={vi.fn()} />
+@@ -806,15 +785,9 @@ describe('providers page capabilities', () => {
+         </ModelSettingsSourceContext.Provider>
+       </MemoryRouter>,
+     );
+-    await screen.findByTestId('plugin-engine-provider-detail');
+-
+-    fireEvent.doubleClick(screen.getByTestId('plugin-engine-provider-row'));
+-    expect(confirmMock).not.toHaveBeenCalled();
+-
+-    const modelRow = document.querySelector('[data-plugin-engine-model="demo-pro"]');
+-    expect(modelRow).toBeTruthy();
+-    expect(modelRow!.querySelector('[role="switch"]')).toBeNull();
+-    expect(modelRow!.querySelector('button')).toBeNull();
++    await screen.findByTestId('provider-detail-scroll');
++    expect(document.getElementById(providersSettings.addProvider.targetId)).toBeTruthy();
++    expect(screen.getByRole('button', { name: 'settings.providers.button.disconnect' })).toBeTruthy();
+   });
+ 
+   it('hides xAI device-code sign-in on standalone host web', async () => {
+diff --git a/apps/desktop/src/renderer/components/settings/providersPageSource.tsx b/apps/desktop/src/renderer/components/settings/providersPageSource.tsx
+index cf72017428..565fbf93b0 100644
+--- a/apps/desktop/src/renderer/components/settings/providersPageSource.tsx
++++ b/apps/desktop/src/renderer/components/settings/providersPageSource.tsx
+@@ -176,8 +176,8 @@ function useSharedTaskCatalogues(receivedShares: ReturnType<typeof useProviderSh
+ 
+ export const isHostWeb = (): boolean => typeof window !== 'undefined' && (window as unknown as { __CINDY_HOST_WEB__?: boolean }).__CINDY_HOST_WEB__ === true;
+ const HOST_WEB_UNSUPPORTED_FEATURES: ReadonlySet<ProvidersPageFeature> = new Set([
+-  'order', 'subscriptionAccounts', 'accountGroups', 'rename', 'resetName', 'providerIcon', 'remove', 'disable', 'pickerHide', 'remoteAccess',
+-  'refreshModels', 'setup', 'disconnect', 'byok', 'byokRefresh', 'fileImport', 'localAppImport', 'shareJoin', 'speechModels', 'localRuntimes',
++  'subscriptionAccounts', 'accountGroups', 'remoteAccess',
++  'refreshModels', 'byok', 'byokRefresh', 'fileImport', 'localAppImport', 'shareJoin', 'speechModels', 'localRuntimes',
+ ]);
+ 
+ export const localProvidersPageSource: ProvidersPageSource = {
 diff --git a/apps/host/src/ipc-bindings/provider-web.ts b/apps/host/src/ipc-bindings/provider-web.ts
 new file mode 100644
 index 0000000000..f14d34938f
@@ -296,10 +523,10 @@ index 0000000000..f14d34938f
 +  };
 +}
 diff --git a/apps/host/src/main.ts b/apps/host/src/main.ts
-index e48fc4884f..0a631f3de9 100644
+index fcfbc3b4f2..d2592709d2 100644
 --- a/apps/host/src/main.ts
 +++ b/apps/host/src/main.ts
-@@ -315,6 +315,7 @@ import { hostAssemblySources } from './assembly/wiring/index.js';
+@@ -354,6 +354,7 @@ import { hostAssemblySources } from './assembly/wiring/index.js';
  import { createHostAssemblyContext } from './assembly/context.js';
  import { createHostReplyScopes } from './assembly/manifest.js';
  import { createProviderSettingsQueues } from './ipc-bindings/provider-custom.js';
@@ -307,10 +534,10 @@ index e48fc4884f..0a631f3de9 100644
  import { migrateAssembledBotResources } from './assembly/bot-resources.js';
  import { createHostCompanionCloudReadPort } from './ipc-bindings/companion-cloud.js';
  import { assembleMakerMemorySettings } from './assembly/maker-memory-settings.js';
-@@ -3887,6 +3888,13 @@ const hostWiringServices: Parameters<typeof hostAssemblySources>[0] & SharedWiri
- };
- const hostAssemblyContext = createHostAssemblyContext(hostAssemblySources(hostWiringServices));
- const hostLearn = learnRuntimeFor(hostAssemblyContext);
+@@ -4569,6 +4570,13 @@ const hostLearn = learnRuntimeFor(hostAssemblyContext);
+ const hostPrFollow = createHostPrFollow(hostAssemblyContext, { scheduler: hostScheduler, isSessionBusy: inputQueue.isTurnRunning, log: hostLog });
+ const hostSettingsObservation = settingsObservationRuntimeFor(hostWiringServices, instanceId);
+ const hostRegionalIm = imRegionalProductionFor(hostAssemblyContext);
 +const webProviders = createHostWebProviderInvoker({
 +  providerCustom: hostAssemblyContext.providerCustom,
 +  providerCatalog: { ...hostAssemblyContext.providerCatalog, ...hostAssemblyContext.ownerIngress },
@@ -318,10 +545,10 @@ index e48fc4884f..0a631f3de9 100644
 +  currentAdmission: hostAssemblyContext.currentAdmission,
 +  getProviderConfig: () => providerConfig,
 +});
- 
- function resumeCompanionInvitations(): void {
-   if (runtime.state !== 'ready' || !account.authenticated || authClosed || hostWriteRefusal()) return;
-@@ -4359,6 +4367,7 @@ const serverDeps = {
+ const resumeCompanionInvitations = createHostCompanionRecovery({ profileDir, profile: () => hostAssemblyContext.companionProfile, servicePath,
+   im: hostRegionalIm, isReady: () => runtime.state === 'ready' && account.authenticated && !authClosed && !hostWriteRefusal() });
+ const ipcRoute = createSkillhubHostIpcRoute({
+@@ -5017,6 +5025,7 @@ const serverDeps = {
      loginFlow.forWeb(caller).cancel();
      agentAuth?.releaseCaller(caller);
      hostConfirmations?.cancelCaller(caller);
@@ -329,7 +556,7 @@ index e48fc4884f..0a631f3de9 100644
    },
    connectController(caller: string, send: Parameters<NonNullable<typeof hostConfirmations>['connect']>[1]) {
      const disconnect = hostConfirmations?.connect(caller, send);
-@@ -4377,6 +4386,7 @@ const serverDeps = {
+@@ -5035,6 +5044,7 @@ const serverDeps = {
      hostConfirmations?.resolve(caller, kind, requestId, confirmed) ?? false,
    cancelPendingAuth: async () => {
      agentAuth?.close();
@@ -337,7 +564,7 @@ index e48fc4884f..0a631f3de9 100644
      await providerConfig?.cancelLogins();
    },
    listRunningSessions: (options: unknown) => listRunningSessions(
-@@ -4666,6 +4676,7 @@ const serverDeps = {
+@@ -5296,6 +5306,7 @@ const serverDeps = {
      onBoundaryStop: ownerBoundary.onStop,
    }),
    providers: () => listProviders({ gateway: currentGateway(), ownerId: runtime.owner }),
@@ -345,7 +572,7 @@ index e48fc4884f..0a631f3de9 100644
    modelVisibilityClaim: () => ({
      dataOwnerId: runtime.owner,
      ownerGeneration: getActiveAppSession().generation,
-@@ -4930,6 +4941,7 @@ async function disposeOwnerRuntime(): Promise<void> {
+@@ -5586,6 +5597,7 @@ async function disposeOwnerRuntimeWithMaintenance(retireMaintenanceHolder: Maint
      clearModelVisibilityMirror();
      agentGraph?.disposePluginEngines();
      pluginEngines?.dispose(); pluginEngines = null;
@@ -355,10 +582,10 @@ index e48fc4884f..0a631f3de9 100644
      setGhostToolApprovalResolver(null);
 diff --git a/apps/host/src/provider-web.test.ts b/apps/host/src/provider-web.test.ts
 new file mode 100644
-index 0000000000..5b7bf74044
+index 0000000000..b81b52564c
 --- /dev/null
 +++ b/apps/host/src/provider-web.test.ts
-@@ -0,0 +1,369 @@
+@@ -0,0 +1,370 @@
 +import assert from 'node:assert/strict';
 +import { once } from 'node:events';
 +import fs from 'node:fs';
@@ -489,6 +716,7 @@ index 0000000000..5b7bf74044
 +          groupBindings.pruneProviderGroupBindings(providerId, null, undefined, { assertWritable: guard }),
 +      },
 +      withAvailabilityPolicyMutation: async (_providerId, run) => run(),
++      stageClearRemoteProviderAccess: () => () => true,
 +      broadcastProviderChanged: () => { state.broadcasts += 1; },
 +      broadcastReferenceModelPricingChanged: () => {},
 +      isOwnerCurrent,
@@ -729,10 +957,10 @@ index 0000000000..5b7bf74044
 +  );
 +});
 diff --git a/apps/host/src/service.mjs b/apps/host/src/service.mjs
-index ecf2dd9a03..521ae361f9 100644
+index 2025d3e0c9..cb62b5b1b6 100644
 --- a/apps/host/src/service.mjs
 +++ b/apps/host/src/service.mjs
-@@ -43,6 +43,36 @@ export const HOST_PATHS_ALLOWED_WHILE_HELD = Object.freeze({
+@@ -45,6 +45,36 @@ export const HOST_PATHS_ALLOWED_WHILE_HELD = Object.freeze({
  });
  const READ_DURING_OWNER_DRAIN = new Set([...HOST_PATHS_ALLOWED_WHILE_HELD.read, ...HOST_PATHS_ALLOWED_WHILE_HELD.trustedRead]);
  const ALLOWED_WHILE_HELD = new Set(Object.values(HOST_PATHS_ALLOWED_WHILE_HELD).flat());
@@ -767,9 +995,9 @@ index ecf2dd9a03..521ae361f9 100644
 +  },
 +});
  
- export function createHostService(deps) {
-   return async function invoke(pathname, body = {}, context = {}) {
-@@ -430,6 +460,12 @@ export function createHostService(deps) {
+ function inputOptions({ item, options }, context) {
+   if (context.trustedNativeClient !== true || getDeviceLinkInvokeContext() || !isDeviceInputSource(item)
+@@ -462,6 +492,12 @@ function createServiceInvoke(deps) {
      if (url.pathname === '/api/providers') {
          return { status: 200, body: await deps.providers() };
      }
@@ -783,12 +1011,12 @@ index ecf2dd9a03..521ae361f9 100644
          return { status: 200, body: await deps.agentAuthState(body.agentKind) };
      }
 diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
-index f13f20aad9..e3db9f08e4 100644
+index f9006f2f49..c6dd45879b 100644
 --- a/apps/host/src/web-shim.test.mjs
 +++ b/apps/host/src/web-shim.test.mjs
-@@ -701,3 +701,58 @@ test('sidebar changes reach the Host as single operations, never as the page mir
-   ]);
-   assert.deepEqual(Array.from(b.api.sidebarSettings.loadSnapshot().hiddenProjectKeys), saved.hiddenProjectKeys);
+@@ -1317,3 +1317,58 @@ test('web auth events retire cached owner data and resist a stale initialize dur
+   assert.deepEqual(changes.at(-1), [4, 4]);
+   assert.equal(b.window.__cindyBoot.auth.ownerId, null);
  });
 +
 +test('custom provider management and discovery routes reach Host service and deliver provider-change pushes', async () => {
@@ -846,10 +1074,10 @@ index f13f20aad9..e3db9f08e4 100644
 +  b.close();
 +});
 diff --git a/apps/web/shim.js b/apps/web/shim.js
-index d603e43c61..f0147f93de 100644
+index 609fba222b..d9f6789561 100644
 --- a/apps/web/shim.js
 +++ b/apps/web/shim.js
-@@ -593,6 +593,13 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -666,6 +666,13 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'maker.setPlanMode': (args) => rpc('/sessions/set-plan-mode', { sessionId: args?.[0], enabled: args?.[1] }),
      'maker.setThinkingEnabled': (args) => rpc('/sessions/set-thinking-enabled', { sessionId: args?.[0], enabled: args?.[1] }),
      'maker.listDesktopCommands': () => ({ success: true, commands: STATIC.emptyList }),
@@ -862,12 +1090,4 @@ index d603e43c61..f0147f93de 100644
 +    'maker.testProviderConnection': (args) => rpc('/providers/test-connection', { input: args?.[0] }),
      'maker.claimLegacyModelVisibilityOwner': () => ({
        ...ownerStamp(),
-       canWriteOwnerScoped: Boolean(boot.auth?.ownerId),
-@@ -1163,6 +1170,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-             'ghosts:install-consent:dismissed': 'ghosts.onInstallConsentDismissed',
-             'maker:auth:state-changed': 'maker.auth.onStateChanged',
-             'maker:auth:login-progress': 'maker.auth.onLoginProgress',
-+            'maker:provider:changed': 'maker.onProvidersChanged',
-             'model-access:status-change': 'modelAccess.onStatusChange',
-             'maker:codex-runtime-route-changed': 'maker.onCodexRuntimeRouteChanged',
-             'maker:session-credential-switch-applied': 'maker.onSessionCredentialSwitchApplied',
+       canWriteOwnerScoped: Boolean(window.__cindyBoot?.auth?.ownerId),

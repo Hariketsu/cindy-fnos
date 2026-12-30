@@ -1,10 +1,137 @@
-# Local patch 0005 (adapted to upstream v0.1.192 / 1387bd356f)
+# Local patch 0005 (adapted to upstream v0.1.214 / e02595f002; Plan B hosted callback polling restored)
 # Upstream issue: https://github.com/makecindy/cindy/issues/10600 (gate #21652)
 # Upstream PR:    https://github.com/makecindy/cindy/pull/11048
-# Removal:        Delete once Host Web login lands upstream and upstream.lock moves past it.
+# Removal:        Delete once Host Web login (including remote social/SSO callback) lands upstream and upstream.lock moves past it.
 
+diff --git a/apps/desktop/src/main/authHostedCallback.ts b/apps/desktop/src/main/authHostedCallback.ts
+new file mode 100644
+index 0000000000..acf5c0a47d
+--- /dev/null
++++ b/apps/desktop/src/main/authHostedCallback.ts
+@@ -0,0 +1,92 @@
++import crypto from 'node:crypto';
++
++import type { DesktopAuthorizationPoll } from '@cindy/auth-client';
++
++import type { AuthLoopbackResult } from './authLoopbackCallback';
++
++export interface DesktopPollCredentials {
++  clientState: string;
++  pollSecret: string;
++}
++
++export function deriveClientStateFromPollSecret(pollSecret: string): string {
++  return crypto.createHash('sha256').update(pollSecret, 'utf8').digest('base64url');
++}
++
++export function createDesktopPollCredentials(): DesktopPollCredentials {
++  const pollSecret = crypto.randomBytes(32).toString('base64url');
++  return { pollSecret, clientState: deriveClientStateFromPollSecret(pollSecret) };
++}
++
++export const HOSTED_CALLBACK_POLL_FAST_INTERVAL_MS = 1_000;
++export const HOSTED_CALLBACK_POLL_SLOW_INTERVAL_MS = 2_000;
++export const HOSTED_CALLBACK_POLL_BACKOFF_AFTER_MS = 30_000;
++export const DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES = 8;
++
++const FALLBACK_POLL_ERROR_CODE = 'AUTH_REQUEST_FAILED';
++
++export function hostedCallbackPollDelayMs(elapsedMs: number): number {
++  return elapsedMs >= HOSTED_CALLBACK_POLL_BACKOFF_AFTER_MS
++    ? HOSTED_CALLBACK_POLL_SLOW_INTERVAL_MS
++    : HOSTED_CALLBACK_POLL_FAST_INTERVAL_MS;
++}
++
++export function mapDesktopAuthorizationPoll(
++  poll: DesktopAuthorizationPoll,
++): AuthLoopbackResult | null {
++  switch (poll.status) {
++    case 'pending':
++      return null;
++    case 'ok':
++      return { code: poll.code };
++    case 'error':
++      return { error: poll.error };
++    case 'expired':
++      return { error: 'INVALID_AUTH_CODE' };
++  }
++}
++
++export function pollErrorCode(error: unknown): string {
++  const code = (error as { code?: unknown } | null)?.code;
++  return typeof code === 'string' && code ? code : FALLBACK_POLL_ERROR_CODE;
++}
++
++export interface HostedCallbackPollingDeps {
++  poll: () => Promise<DesktopAuthorizationPoll>;
++  sleep: (ms: number) => Promise<void>;
++  now: () => number;
++  signal: AbortSignal;
++  timeoutMs: number;
++  maxConsecutiveFailures?: number;
++}
++
++export async function runHostedCallbackPolling(
++  deps: HostedCallbackPollingDeps,
++): Promise<AuthLoopbackResult> {
++  const maxFailures =
++    deps.maxConsecutiveFailures ?? DEFAULT_MAX_CONSECUTIVE_POLL_FAILURES;
++  const startedAt = deps.now();
++  let consecutiveFailures = 0;
++
++  for (;;) {
++    if (deps.signal.aborted) return { error: 'USER_CANCELLED' };
++    if (deps.now() - startedAt >= deps.timeoutMs) {
++      return { error: 'REQUEST_TIMEOUT' };
++    }
++
++    try {
++      const outcome = await deps.poll();
++      consecutiveFailures = 0;
++      const settled = mapDesktopAuthorizationPoll(outcome);
++      if (settled) return settled;
++    } catch (error) {
++      if (deps.signal.aborted) return { error: 'USER_CANCELLED' };
++      consecutiveFailures += 1;
++      if (consecutiveFailures >= maxFailures) {
++        return { error: pollErrorCode(error) };
++      }
++    }
++
++    await deps.sleep(hostedCallbackPollDelayMs(deps.now() - startedAt));
++  }
++}
+diff --git a/apps/host/src/auth/endpoints.mjs b/apps/host/src/auth/endpoints.mjs
+index 870ce9c553..89df8ee871 100644
+--- a/apps/host/src/auth/endpoints.mjs
++++ b/apps/host/src/auth/endpoints.mjs
+@@ -5,7 +5,7 @@ import { hostRuntimeLayout } from '../runtime-layout.mjs';
+ /**
+  * @param {'cn' | 'global'} region
+  * @param {string} [overrideDir]
+- * @returns {{ authApiBaseUrl: string, websiteUrl?: string, cloudInstanceApiBaseUrl?: string, deviceLinkApiBaseUrl?: string, oauthBrokerApiBaseUrl?: string, modelAccessApiBaseUrl?: string, shareBaseUrl?: string, agentNetApiBaseUrl?: string, chatApiBaseUrl?: string, ossApiBaseUrl?: string, cdnBaseUrl?: string, cindySkillHubApiBaseUrl?: string, pluginApiBaseUrl?: string, webhookApiBaseUrl?: string, telegramHookWsUrl?: string, feishuHookWsUrl?: string, discordHookWsUrl?: string, wecomHookWsUrl?: string, dingtalkHookWsUrl?: string }}
++ * @returns {{ authApiBaseUrl: string, websiteUrl?: string, authDesktopCallbackUrl?: string, cloudInstanceApiBaseUrl?: string, deviceLinkApiBaseUrl?: string, oauthBrokerApiBaseUrl?: string, modelAccessApiBaseUrl?: string, shareBaseUrl?: string, agentNetApiBaseUrl?: string, chatApiBaseUrl?: string, ossApiBaseUrl?: string, cdnBaseUrl?: string, cindySkillHubApiBaseUrl?: string, pluginApiBaseUrl?: string, webhookApiBaseUrl?: string, telegramHookWsUrl?: string, feishuHookWsUrl?: string, discordHookWsUrl?: string, wecomHookWsUrl?: string, dingtalkHookWsUrl?: string }}
+  */
+ export function readAuthEndpoints(region, overrideDir = process.env.CINDY_HOST_ENDPOINT_DIR) {
+   const dir = overrideDir?.trim() || hostRuntimeLayout().configDir;
+@@ -20,6 +20,7 @@ function parseAuthEndpoints(text, file) {
+     throw new Error(`endpoint manifest has no usable authApiBaseUrl: ${file}`);
+   }
+   const websiteUrl = trustedServiceUrl(manifest.websiteUrl);
++  const callback = manifest.authDesktopCallbackUrl;
+   const readHookUrl = value => {
+     if (typeof value !== 'string' || !value) return undefined;
+     try {
+@@ -67,6 +68,7 @@ function parseAuthEndpoints(text, file) {
+       ? { shareBaseUrl: manifest.shareBaseUrl.replace(/\/+$/, '') } : {}),
+     ...(typeof manifest.agentNetApiBaseUrl === 'string' && /^https:\/\//.test(manifest.agentNetApiBaseUrl)
+       ? { agentNetApiBaseUrl: manifest.agentNetApiBaseUrl.replace(/\/+$/, '') } : {}),
++    ...(typeof callback === 'string' && callback ? { authDesktopCallbackUrl: callback } : {}),
+   };
+ }
+ 
 diff --git a/apps/host/src/auth/login-flow.test.mjs b/apps/host/src/auth/login-flow.test.mjs
-index 596b3ee6da..bee9fea1c3 100644
+index 198f2ccde3..6d1b84410d 100644
 --- a/apps/host/src/auth/login-flow.test.mjs
 +++ b/apps/host/src/auth/login-flow.test.mjs
 @@ -4,7 +4,7 @@ import os from 'node:os';
@@ -16,7 +143,15 @@ index 596b3ee6da..bee9fea1c3 100644
  import { configureProjectionBoundaryOwnerCommit } from '../../../desktop/src/main/authBoundaryQuarantine.ts';
  import {
    AUTH_ACCOUNT_LOGOUT_TOMBSTONES_KEY,
-@@ -399,6 +399,144 @@ test('S4: new begin supersedes earlier transaction with AUTH_FLOW_SUPERSEDED, an
+@@ -38,6 +38,7 @@ const SENTINELS = {
+   verificationTicket: 'SENTINEL_VERIFY_TICKET_V33G',
+   bindTicket: 'SENTINEL_BIND_TICKET_B44H',
+   pkceVerifier: 'SENTINEL_PKCE_VERIFIER_K55I',
++  pollSecret: 'SENTINEL_POLL_SECRET_S66J',
+ };
+ 
+ const PROVIDERS = {
+@@ -402,6 +403,144 @@ test('S4: new begin supersedes earlier transaction with AUTH_FLOW_SUPERSEDED, an
    assert.equal(done.state?.step, 'completed');
  });
  
@@ -162,19 +297,67 @@ index 596b3ee6da..bee9fea1c3 100644
    const token = 'test-host-bearer-token-0123456789abcdef';
    const instanceId = 'inst-batch1-test';
 diff --git a/apps/host/src/auth/login-flow.ts b/apps/host/src/auth/login-flow.ts
-index c9e7882698..747d20c594 100644
+index b4f81f6026..07d19c765a 100644
 --- a/apps/host/src/auth/login-flow.ts
 +++ b/apps/host/src/auth/login-flow.ts
-@@ -73,6 +73,7 @@ export interface HostLoginFlowDeps {
+@@ -12,6 +12,7 @@ import {
+   type AuthMembership,
+   type AuthRegion,
+   type AuthTokenPair,
++  type DesktopAuthorizationPoll,
+   type LoginMethod,
+   type LoginOutcome,
+   type ProviderConfig,
+@@ -26,6 +27,10 @@ import {
+   type DesktopLoginState,
+ } from '../../../desktop/src/shared/authIpc.ts';
+ import { LOGIN_CAPTCHA_PAGE_PATH } from '../../../desktop/src/shared/webviewPartition.ts';
++import {
++  createDesktopPollCredentials,
++  runHostedCallbackPolling,
++} from '../../../desktop/src/main/authHostedCallback.ts';
+ import { closeAuthLoopbackServer, handleAuthLoopbackRequest } from '../../../desktop/src/main/authLoopbackCallback.ts';
+ import { assertHostSessionRegion } from './region-policy.ts';
+ 
+@@ -46,6 +51,10 @@ export interface HostLoginAuthClient {
+     state: string;
+   }): string;
+   exchangeAuthorizationCode(code: string, codeVerifier: string): Promise<LoginOutcome>;
++  pollDesktopAuthorization?(
++    pollSecret: string,
++    options?: { signal?: AbortSignal },
++  ): Promise<DesktopAuthorizationPoll>;
+   signup(signupTicket: string): Promise<LoginOutcome>;
+   exchangeAccountMembership(accountToken: string, membershipId: string): Promise<AuthTokenPair>;
+   selectAccount(loginTicket: string, accountId: string): Promise<LoginOutcome>;
+@@ -62,7 +71,9 @@ export interface HostLoginFlowDeps {
+   readonly createAuthClient: (realm: AuthRegion) => HostLoginAuthClient;
+   readonly getEndpoints: (realm: AuthRegion) => {
      readonly authApiBaseUrl: string;
-     readonly authDesktopCallbackUrl?: string;
++    readonly authDesktopCallbackUrl?: string;
    };
 +  readonly canStartWebLogin?: () => boolean;
    readonly openBrowser: (url: string) => Promise<void>;
    readonly completeLogin: (input: {
      outcome: Extract<LoginOutcome, { status: 'ok' }>;
-@@ -235,6 +236,23 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
-   let pendingPersonalLogin: { outcome: Extract<LoginOutcome, { status: 'ok' }>; realm: AuthRegion } | null = null;
+@@ -79,6 +90,7 @@ export interface HostLoginFlowDeps {
+   };
+   readonly generatePkce?: () => { codeVerifier: string; codeChallenge: string };
+   readonly generateState?: () => string;
++  readonly generatePollCredentials?: () => { pollSecret: string; clientState: string };
+   readonly browserAuthTimeoutMs?: number;
+   readonly now?: () => number;
+   readonly log?: (level: 'info' | 'warn', message: string, fields?: Record<string, string | number | boolean>) => void;
+@@ -206,6 +218,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+   const now = deps.now ?? Date.now;
+   const genPkce = deps.generatePkce ?? defaultGeneratePkce;
+   const genState = deps.generateState ?? (() => crypto.randomUUID());
++  const genPoll = deps.generatePollCredentials ?? createDesktopPollCredentials;
+ 
+   let flowEpoch = 0;
+   let commitSealedEpoch: number | null = null;
+@@ -234,6 +247,23 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+   } | null = null;
  
    let activeBrowserCancel: (() => void) | null = null;
 +  let controller: string | null = null;
@@ -195,9 +378,9 @@ index c9e7882698..747d20c594 100644
 +    return { success: false, code: 'AUTH_FLOW_SUPERSEDED', state: controller === caller ? sanitizeLoginState(loginFlowState) : null };
 +  }
  
-   function clearIdleTimer(): void {
-     if (idleTimer !== null) {
-@@ -287,11 +305,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+   function clearRestoredNotice(): void {
+     const current = activeRestoredNotice;
+@@ -302,11 +332,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
  
    function expireIfIdle(): void {
      if (commitSealedEpoch !== null || activeBrowserCancel !== null) return;
@@ -210,19 +393,23 @@ index c9e7882698..747d20c594 100644
    }
  
    async function endRefusedSession(client: HostLoginAuthClient, accessToken: string | undefined): Promise<void> {
-@@ -358,6 +372,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -373,8 +399,53 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
      realm: AuthRegion,
      params: { kind: 'social' | 'sso'; providerOrConnectionId: string; codeChallenge: string; state: string },
      signal: AbortSignal,
 +    authorize?: (url: string) => void,
    ): Promise<{ code: string } | { error: string }> {
-     const endpoints = deps.getEndpoints(realm);
-     if (endpoints.authDesktopCallbackUrl && typeof client.pollDesktopAuthorization === 'function') {
-@@ -369,7 +384,23 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
-         codeChallenge: params.codeChallenge,
-         state: clientState,
-       });
--      await deps.openBrowser(authorizeUrl);
+-    const { authApiBaseUrl } = deps.getEndpoints(realm);
++    const endpoints = deps.getEndpoints(realm);
++    if (endpoints.authDesktopCallbackUrl && typeof client.pollDesktopAuthorization === 'function') {
++      const { pollSecret, clientState } = genPoll();
++      const authorizeUrl = client.buildAuthorizeUrl({
++        kind: params.kind,
++        providerOrConnectionId: params.providerOrConnectionId,
++        redirectUri: endpoints.authDesktopCallbackUrl,
++        codeChallenge: params.codeChallenge,
++        state: clientState,
++      });
 +      if (authorize) {
 +        const url = new URL(authorizeUrl);
 +        const base = new URL(endpoints.authApiBaseUrl);
@@ -240,18 +427,28 @@ index c9e7882698..747d20c594 100644
 +      } else {
 +        await deps.openBrowser(authorizeUrl);
 +      }
-       const pollDesktop = client.pollDesktopAuthorization.bind(client);
-       return runHostedCallbackPolling({
-         poll: () => pollDesktop(pollSecret, { signal }),
-@@ -386,6 +417,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
-       });
-     }
- 
++      const pollDesktop = client.pollDesktopAuthorization.bind(client);
++      return runHostedCallbackPolling({
++        poll: () => pollDesktop(pollSecret, { signal }),
++        sleep: (ms) => new Promise<void>((resolve) => {
++          if (signal.aborted) { resolve(); return; }
++          const onAbort = () => { clearTimeout(t); resolve(); };
++          const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
++          t.unref?.();
++          signal.addEventListener('abort', onAbort, { once: true });
++        }),
++        now,
++        signal,
++        timeoutMs,
++      });
++    }
++
 +    if (authorize) throw new AuthApiError('BROWSER_OPEN_FAILED', 409, 'Hosted callback unavailable');
++    const { authApiBaseUrl } = endpoints;
      const server = createServer();
      const port = await listenOnLoopback(server);
      const redirectUri = `http://127.0.0.1:${port}/auth/callback`;
-@@ -451,9 +483,9 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -430,9 +501,9 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
        await endRefusedSession(client, outcome.accessToken);
        throw new AuthApiError('HOST_PROFILE_IN_USE_BY_DESKTOP', 409, 'Profile is in use by desktop');
      }
@@ -263,7 +460,7 @@ index c9e7882698..747d20c594 100644
      }
      try {
        assertHostSessionRegion({
-@@ -575,13 +607,15 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -562,13 +633,15 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
      return loginFlowState;
    }
  
@@ -283,7 +480,7 @@ index c9e7882698..747d20c594 100644
      flowEpoch += 1;
      const expectedEpoch = flowEpoch;
      providersFlight = null;
-@@ -592,33 +626,34 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -579,33 +652,34 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
        const state = await loadProviders(expectedEpoch, { forceReplace: true });
        return { success: true, state: sanitizeLoginState(state)! };
      } catch (error) {
@@ -326,7 +523,7 @@ index c9e7882698..747d20c594 100644
        const { code, status, retryAt } = sanitizeCode(error);
        deps.log?.('warn', 'host login state load failed', { stage: 'state', code, status });
        const errState = loginPreparingErrorState(code, retryAt, code === 'INVALID_RESPONSE' ? status : undefined);
-@@ -643,14 +678,18 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -630,14 +704,18 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
      clearSecrets();
      loginFlowState = null;
      lastActivityAt = null;
@@ -347,7 +544,7 @@ index c9e7882698..747d20c594 100644
      const action = parseDesktopLoginAction(rawAction);
      if (!action) {
        return { success: false, code: 'INVALID_AUTH_ACTION', state: sanitizeLoginState(loginFlowState) };
-@@ -679,7 +718,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -666,7 +744,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
          touchActivity();
          return { success: true, state: sanitizeLoginState(loginFlowState)! };
        }
@@ -356,7 +553,7 @@ index c9e7882698..747d20c594 100644
      }
  
      if (activeActionEpoch === flowEpoch) {
-@@ -867,6 +906,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -854,6 +932,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
                state,
              },
              cancellation.signal,
@@ -364,7 +561,7 @@ index c9e7882698..747d20c594 100644
            );
            assertFlowCurrent(actionEpoch);
            if ('error' in callback) {
-@@ -966,9 +1006,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -953,9 +1032,7 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
        );
        return { success: true, state: sanitizeLoginState(await acceptOutcome(outcome, actionEpoch, loginRealm))! };
      } catch (error) {
@@ -375,7 +572,7 @@ index c9e7882698..747d20c594 100644
        const { code, status, retryAt } = sanitizeCode(error);
        deps.log?.('warn', 'host login action failed', { action: action.type, code, status });
        if (FLOW_TERMINAL_ERROR_CODES.has(code)) {
-@@ -983,12 +1021,14 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -970,12 +1047,14 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
          FLOW_TERMINAL_ERROR_CODES.has(code) || code === 'CREDENTIAL_STORE_UNAVAILABLE'
            ? errState
            : (stateBeforeAction ?? errState);
@@ -392,7 +589,7 @@ index c9e7882698..747d20c594 100644
      } finally {
        if (activeActionEpoch === actionEpoch) {
          activeActionEpoch = null;
-@@ -1005,9 +1045,27 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
+@@ -992,9 +1071,27 @@ export function createHostLoginFlow(deps: HostLoginFlowDeps) {
      commitSealedEpoch = null;
      activeActionEpoch = null;
      lastActivityAt = null;
@@ -420,11 +617,172 @@ index c9e7882698..747d20c594 100644
      begin,
      getState,
      getCaptchaChallengeUrl,
+diff --git a/apps/host/src/auth/login.mjs b/apps/host/src/auth/login.mjs
+index c455ae7ff1..293fce822b 100644
+--- a/apps/host/src/auth/login.mjs
++++ b/apps/host/src/auth/login.mjs
+@@ -5,6 +5,10 @@ import { CAPTCHA_CHALLENGE_PAGE_PATH, captchaRequiredActionForVerificationKind,
+ import { serializeHostSession } from './device-identity.mjs';
+ 
+ import { AUTH_SESSION_KEY } from '../../../desktop/src/main/authCredentialKeys.ts';
++import {
++  createDesktopPollCredentials,
++  runHostedCallbackPolling,
++} from '../../../desktop/src/main/authHostedCallback.ts';
+ import {
+   closeAuthLoopbackServer,
+   handleAuthLoopbackRequest,
+@@ -122,10 +126,11 @@ function listenOnLoopback(server) {
+  *   admitAccount?: (membership: { id: string }) => void,
+  *   persistSession?: (record: string, membership: { id: string }) => Promise<void>,
+  *   refusedSessionLogoutTimeoutMs?: number,
+- *   openBrowser: (url: string, callback: { port: number }) => Promise<void>,
++ *   hostedCallbackUrl?: string,
++ *   openBrowser: (url: string, callback?: { port?: number }) => Promise<void>,
+  *   readCallbackAddress?: (signal: AbortSignal) => Promise<string | null>,
+  *   method?: string,
+- *   authApiBaseUrl: string,
++ *   authApiBaseUrl?: string,
+  *   showChallenge?: (url: string) => void,
+  *   readSecret?: (label: string) => Promise<string>,
+  *   choosePersonalMethod?: (methods: string[]) => Promise<string>,
+@@ -134,6 +139,7 @@ function listenOnLoopback(server) {
+  *   onAuthorizeUrl?: (url: string) => void,
+  *   onSignedIn?: (accessToken: string) => Promise<void>,
+  *   signal?: AbortSignal,
++ *   now?: () => number,
+  * }} deps
+  * `readCallbackAddress` lets the user finish on another device: it resolves the pasted address, or null once `signal` aborts.
+  * `onSignedIn` gets the access token of this explicit sign-in (held in memory only), after the session is saved.
+@@ -156,7 +162,9 @@ export async function runHostLogin(deps) {
+       pair = await loginByPhone(deps, method.challengeRequired);
+     } else {
+       const {verifier,challenge}=pkce();
+-      const authorization=await authorizeViaLoopback({...deps,method,challenge});
++      const authorization=deps.hostedCallbackUrl && typeof deps.client.pollDesktopAuthorization === 'function'
++        ? await authorizeViaHostedCallback({...deps,method,challenge})
++        : await authorizeViaLoopback({...deps,method,challenge});
+       if ('error' in authorization) throw new Error(`browser authorization failed: ${authorization.error}`);
+       try { pair=await deps.client.exchangeAuthorizationCode(authorization.code,verifier); }
+       catch (error) {
+@@ -206,6 +214,31 @@ async function endRefusedSession(deps, accessToken) {
+   }
+ }
+ 
++async function authorizeViaHostedCallback({ client, method, challenge, hostedCallbackUrl, openBrowser, onAuthorizeUrl, signal, now }) {
++  const { clientState, pollSecret } = createDesktopPollCredentials();
++  const url = client.buildAuthorizeUrl({
++    kind: method.type,
++    providerOrConnectionId: method.providerOrConnectionId,
++    redirectUri: hostedCallbackUrl,
++    codeChallenge: challenge,
++    state: clientState,
++  });
++  onAuthorizeUrl?.(url);
++  await openBrowser(url);
++  return runHostedCallbackPolling({
++    poll: () => client.pollDesktopAuthorization(pollSecret, { signal }),
++    sleep: (ms) => new Promise((resolve) => {
++      if (signal?.aborted) { resolve(); return; }
++      const onAbort = () => { clearTimeout(t); resolve(); };
++      const t = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
++      signal?.addEventListener('abort', onAbort, { once: true });
++    }),
++    now: now ?? Date.now,
++    signal: signal ?? new AbortController().signal,
++    timeoutMs: BROWSER_AUTH_TIMEOUT_MS,
++  });
++}
++
+ function parsePastedCallback(answer, port, state) {
+   let url;
+   try { url = new URL(/^https?:\/\//i.test(answer) ? answer : `http://${answer}`); }
+diff --git a/apps/host/src/auth/login.test.mjs b/apps/host/src/auth/login.test.mjs
+index 11bddaaad0..1bd1a6e56a 100644
+--- a/apps/host/src/auth/login.test.mjs
++++ b/apps/host/src/auth/login.test.mjs
+@@ -128,3 +128,32 @@ test('enterprise login uses the discovered SSO connection and persists only an o
+   assert.equal(captured.url.input.providerOrConnectionId, 'work');
+   assert.ok(store.records.has(AUTH_SESSION_KEY));
+ });
++
++test('hosted callback login polls authorization without binding a loopback listener', async () => {
++  const store = memoryStore();
++  const captured = {};
++  const client = fakeClient(null, captured);
++  let pollCalls = 0;
++  client.pollDesktopAuthorization = async (secret) => {
++    pollCalls += 1;
++    captured.pollSecret = secret;
++    return pollCalls === 1 ? { status: 'pending' } : { status: 'ok', code: 'hosted-code' };
++  };
++  let nowMs = 0;
++  const result = await runHostLogin({
++    client,
++    store,
++    region: 'global',
++    hostedCallbackUrl: 'https://auth.example/api/auth/desktop/callback',
++    openBrowser: async (url, callback) => { captured.opened = url; captured.callback = callback; },
++    now: () => { nowMs += 1000; return nowMs; },
++  });
++
++  assert.deepEqual(result, { authenticated: true, realm: 'global', method: 'github' });
++  assert.equal(captured.url.input.redirectUri, 'https://auth.example/api/auth/desktop/callback');
++  assert.match(captured.url.input.state, /^[A-Za-z0-9_-]{43}$/);
++  assert.equal(captured.callback, undefined);
++  assert.equal(pollCalls, 2);
++  assert.equal(captured.exchange.code, 'hosted-code');
++  assert.ok(store.records.has(AUTH_SESSION_KEY));
++});
+diff --git a/apps/host/src/login-cli.mjs b/apps/host/src/login-cli.mjs
+index eecfd3b369..6bcddfb474 100644
+--- a/apps/host/src/login-cli.mjs
++++ b/apps/host/src/login-cli.mjs
+@@ -304,12 +304,14 @@ export async function runLoginCommand(argv, io = {}) {
+       });
+     },
+     authApiBaseUrl: endpoints.authApiBaseUrl,
++    hostedCallbackUrl: noOpen ? endpoints.authDesktopCallbackUrl : undefined,
+     readSecret: label => readSecret(io, label),
+     showChallenge: url => out(`Open this link on a device with a browser. After verification, paste the full address here, including #cindy-captcha=. Keep it private.\n${url}`),
+-    readCallbackAddress: noOpen && isInteractive(io)
++    readCallbackAddress: noOpen && isInteractive(io) && !endpoints.authDesktopCallbackUrl
+       ? signal => readCallbackAddress(io, signal)
+       : undefined,
+-    openBrowser: async (url, { port }) => {
++    openBrowser: async (url, callback) => {
++      const port = callback?.port;
+       out(organization
+         ? noOpen
+           ? 'Open the following Cindy login page on a device with a browser.'
+@@ -318,13 +320,15 @@ export async function runLoginCommand(argv, io = {}) {
+           ? 'Complete verification in your browser. Open the Cindy sign-in link below on a device with a browser.'
+           : 'Complete verification in your browser. Opening the Cindy sign-in page…');
+       out(`If it does not open, visit:\n${url}`);
+-      if (!noOpen) out('To use a browser on another device, run login again with --no-open.');
+-      else if (isInteractive(io)) {
+-        out(`If that browser is on another device, its last page will not load. Copy the full address (it starts with http://127.0.0.1:${port}/) and paste it here within 60 seconds.`
+-          + '\nPaste it only into this terminal. Never send it to anyone: it signs in to your account.');
+-      } else {
+-        out(`The browser returns to 127.0.0.1:${port} on this computer. To use a browser on another device, run login in an interactive terminal, `
+-          + `or forward the port first: ssh -L ${port}:127.0.0.1:${port} <this computer>`);
++      if (port) {
++        if (!noOpen) out('To use a browser on another device, run login again with --no-open.');
++        else if (isInteractive(io)) {
++          out(`If that browser is on another device, its last page will not load. Copy the full address (it starts with http://127.0.0.1:${port}/) and paste it here within 60 seconds.`
++            + '\nPaste it only into this terminal. Never send it to anyone: it signs in to your account.');
++        } else {
++          out(`The browser returns to 127.0.0.1:${port} on this computer. To use a browser on another device, run login in an interactive terminal, `
++            + `or forward the port first: ssh -L ${port}:127.0.0.1:${port} <this computer>`);
++        }
+       }
+       if (!noOpen) {
+         try { await openInSystemBrowser(url); }
 diff --git a/apps/host/src/main.ts b/apps/host/src/main.ts
-index f955759878..e48fc4884f 100644
+index 5adf1e8501..fcfbc3b4f2 100644
 --- a/apps/host/src/main.ts
 +++ b/apps/host/src/main.ts
-@@ -4273,6 +4273,7 @@ const serverDeps = {
+@@ -4931,6 +4931,7 @@ const serverDeps = {
    shimPrebuilt: layout.packaged,
    bootValues: () => {
      const profile = currentProfileSettings();
@@ -432,7 +790,7 @@ index f955759878..e48fc4884f 100644
      return {
        appVersion: layout.version,
        platform: process.platform,
-@@ -4280,9 +4281,10 @@ const serverDeps = {
+@@ -4938,9 +4939,10 @@ const serverDeps = {
        locale: Intl.DateTimeFormat().resolvedOptions().locale,
        voiceInput: profile.voiceInput,
        harness: harnessBinaries.status(),
@@ -446,7 +804,7 @@ index f955759878..e48fc4884f 100644
        appearance: profile.appearance,
        layout: profile.layout,
        sidebar: profile.sidebar,
-@@ -4353,7 +4355,11 @@ const serverDeps = {
+@@ -5011,7 +5013,11 @@ const serverDeps = {
      if (!agentAuth) throw new Error('Agent runtime is unavailable');
      return agentAuth.invoke(channel, args, caller);
    },
@@ -459,7 +817,7 @@ index f955759878..e48fc4884f 100644
    connectController(caller: string, send: Parameters<NonNullable<typeof hostConfirmations>['connect']>[1]) {
      const disconnect = hostConfirmations?.connect(caller, send);
      if (caller !== `local-api:${instanceId}`) return () => disconnect?.();
-@@ -4383,6 +4389,7 @@ const serverDeps = {
+@@ -5042,6 +5048,7 @@ const serverDeps = {
      const ok = await refreshAuthSession();
      return { ok, ...projectAuthState() };
    },
@@ -467,7 +825,7 @@ index f955759878..e48fc4884f 100644
    authAccounts: {
      list: async () => {
        await startup.catch(() => undefined);
-@@ -5162,6 +5169,7 @@ const accountSwitcher = createHostAccountSwitcher({
+@@ -5841,6 +5848,7 @@ const accountSwitcher = createHostAccountSwitcher({
  
  const loginFlow = createHostLoginFlow({
    buildRegion: hostPackageRegion(),
@@ -476,10 +834,10 @@ index f955759878..e48fc4884f 100644
    createAuthClient: createHostAuthClient,
    getEndpoints: (realm) => readAuthEndpoints(realm),
 diff --git a/apps/host/src/server.mjs b/apps/host/src/server.mjs
-index 507bd24d55..3a6ef92201 100644
+index da186bf648..7e67b2c568 100644
 --- a/apps/host/src/server.mjs
 +++ b/apps/host/src/server.mjs
-@@ -51,6 +51,7 @@ function isWebAuthorized(request, deps) {
+@@ -90,6 +90,7 @@ function isWebAuthorized(request, deps) {
    return deps.webAuth.accepts(request.headers.cookie);
  }
  
@@ -487,9 +845,9 @@ index 507bd24d55..3a6ef92201 100644
  const MIME = {
    '.html': 'text/html; charset=utf-8',
    '.js': 'text/javascript; charset=utf-8',
-@@ -360,8 +361,10 @@ export function createHostServer(input) {
+@@ -609,8 +610,10 @@ export function createHostServer(input) {
          url.pathname === hostIpcPath(DOCUMENT_LIFETIME_CONTROL) && request.method === 'POST';
-       const consent = request.method === 'POST' && isConsentPath(url.pathname) && nativeDocument() && !!deps.nativeWindowPublicKey;
+       const consent = request.method === 'POST' && isConsentPath(url.pathname) && nativeDocument() && !!readNativeWindowKey();
        const signedOutConsent = consent && deps.isCleanlySignedOutIdle?.() === true;
 +      const signedOutEvents = request.method === 'GET' && url.pathname === '/events' && !isTrustedNativeClient()
 +        && deps.isOwnerReady?.() === false && deps.isCleanlySignedOutIdle?.() === true;
@@ -499,7 +857,7 @@ index 507bd24d55..3a6ef92201 100644
            if (request.method === 'POST' && url.pathname.startsWith('/api/relaunch/')) {
              if (!isWebAuthorized(request, deps)) { send(response, 401, { error: 'unauthorized' }); return; }
              if (!isTrustedNativeClient()) {
-@@ -548,7 +551,7 @@ export function createHostServer(input) {
+@@ -807,7 +810,7 @@ export function createHostServer(input) {
          if (ownerPaused || logoutFlight) { send(response, 409, { error: 'owner_runtime_unavailable' }); return; }
          const session = deps.webAuth.exchange(body.code);
          if (!session) { send(response, 401, { error: 'pairing_expired' }); return; }
@@ -508,7 +866,7 @@ index 507bd24d55..3a6ef92201 100644
          return;
        }
        if ((request.method === 'GET' || request.method === 'HEAD') && (url.pathname === '/connect' || url.pathname === '/connect.js'
-@@ -598,10 +601,18 @@ export function createHostServer(input) {
+@@ -893,10 +896,18 @@ export function createHostServer(input) {
            send(response, 409, { error: 'owner_runtime_unavailable' }); return;
          }
          if (url.pathname === '/api/auth/logout') {
@@ -528,18 +886,18 @@ index 507bd24d55..3a6ef92201 100644
          const caller = deps.webAuth.caller?.(request.headers.cookie)
            ?? (isAuthorized(request.headers.authorization, deps.token) ? `local-api:${deps.instanceId}` : null);
          if (url.pathname.startsWith(HOST_IPC_PATH_PREFIX)) {
-@@ -775,6 +786,10 @@ export function createHostServer(input) {
+@@ -1105,6 +1116,10 @@ export function createHostServer(input) {
          const regionalSlot = Symbol();
          const pendingRegional = new Map();
-         const writeEvent = (event, live = false) => {
-+          if (!native && (signedOutEvents || ownerRequestUnavailable()) && event.type !== 'auth_changed') {
-+            if (versioned) response.write(`data: ${JSON.stringify({ type: 'host_event_hidden', seq: event.seq })}\n\n`);
+         const writeEvent = (hostEvent, live = false) => {
++          if (!native && (signedOutEvents || ownerRequestUnavailable()) && hostEvent.type !== 'auth_changed') {
++            if (versioned) response.write(`data: ${JSON.stringify({ type: 'host_event_hidden', seq: hostEvent.seq })}\n\n`);
 +            return;
 +          }
+           const event = native ? hostEvent : webRosterEvent(hostEvent);
            if (live && event[regionalSlot]) {
              const pending = pendingRegional.get(event[regionalSlot]);
-             if (pending?.current()) {
-@@ -828,7 +843,7 @@ export function createHostServer(input) {
+@@ -1165,7 +1180,7 @@ export function createHostServer(input) {
  
          const sinceHeader = request.headers['last-event-id'];
          const sinceQuery = url.searchParams.get('since') ?? url.searchParams.get('lastEventId') ?? url.searchParams.get('after');
@@ -548,8 +906,8 @@ index 507bd24d55..3a6ef92201 100644
          if (versioned) {
            const replay = deps.events.replay({ since: sinceVal, runtime: url.searchParams.get('runtime') });
            const { events, ...cursor } = replay;
-@@ -864,16 +879,18 @@ export function createHostServer(input) {
-           if (!isWebAuthorized(request, deps)) { response.end(); return; }
+@@ -1203,18 +1218,20 @@ export function createHostServer(input) {
+           if (!isWebAuthorized(request, deps)) { onRevokeStream?.(); response.end(); return; }
            writeEvent(event, true);
            response.flush?.();
 +          if (!native && event.type === 'auth_changed' && signedOutEvents !== ownerRequestUnavailable()) response.end();
@@ -562,15 +920,17 @@ index 507bd24d55..3a6ef92201 100644
 +            || response.writableLength > HOST_PROMPT_BUFFER_BYTES || !isWebAuthorized(request, deps)) return false;
            const written = response.write(`data: ${JSON.stringify({ type: 'host_prompt', channel: event.channel, payload: event.payload })}\n\n`);
            response.flush?.();
-           return written || response.writableLength === 0;
+           return written || response.writableLength === 0 ||
+             (event.channel === 'ghosts:live-screen-view' && event.payload?.retire === true) || event.channel === 'plugin-ui:action';
          };
+         const pluginUiFrames = versioned && url.searchParams.get('pluginUi') === '1' && isTrustedNativeClient();
 -        const disconnectController = confirmationCaller && versioned && url.searchParams.get('confirmations') === '1'
 +        const disconnectController = !signedOutEvents && confirmationCaller && versioned && url.searchParams.get('confirmations') === '1'
            ? deps.connectController?.(confirmationCaller, sendPrompt) : undefined;
          if (connected && disconnectController?.registerDocument && requestedOwner && Number.isSafeInteger(requestedGeneration)) {
            const controller = new AbortController();
 diff --git a/apps/host/src/server.test.mjs b/apps/host/src/server.test.mjs
-index 01a0c33146..0760518565 100644
+index 2a4c722452..779e7ae801 100644
 --- a/apps/host/src/server.test.mjs
 +++ b/apps/host/src/server.test.mjs
 @@ -12,6 +12,7 @@ import { createPlatformClientBridge } from './platform/client-bridge.ts';
@@ -581,10 +941,11 @@ index 01a0c33146..0760518565 100644
  import { HOST_IM_STATUS_INVALIDATED } from '../../desktop/src/shared/imClientControl.ts';
  import { pinMaintenanceControl, publishHostEndpoint, readHostProcessStatus } from './control.mjs';
  import Database from 'better-sqlite3';
-@@ -800,6 +801,123 @@ test('a refused owner request says why when the Host knows, and stays a bare err
-   assert.deepEqual(await ask(undefined), { status: 409, body: { error: 'owner_runtime_unavailable' } });
+@@ -1210,3 +1211,120 @@ test('hasNativeClient tracks connected native event streams and ignores web stre
+   await nativeClosed;
+   assert.equal(server.hasNativeClient(), false);
  });
- 
++
 +test('web login routes authenticate the caller, gate mutations and rotate only the logging-out browser pairing', async t => {
 +  const webAuth = createWebAuth();
 +  const paired = () => `cindy_host_web=${webAuth.exchange(webAuth.pair())}`;
@@ -701,15 +1062,11 @@ index 01a0c33146..0760518565 100644
 +  server.freezeOwnerRequests();
 +  assert.equal((await open({ cookie })).status, 409);
 +});
-+
- test('private Host pushes are native-only in live SSE and both replay modes', async t => {
-   const instanceId = 'fixture-host';
-   const events = createEventHub();
 diff --git a/apps/host/src/service.mjs b/apps/host/src/service.mjs
-index 54dda3d582..ecf2dd9a03 100644
+index 522338aeb7..2025d3e0c9 100644
 --- a/apps/host/src/service.mjs
 +++ b/apps/host/src/service.mjs
-@@ -49,21 +49,38 @@ export function createHostService(deps) {
+@@ -64,21 +64,38 @@ function createServiceInvoke(deps) {
      const url = { pathname };
      const held = deps.profileHold?.();
  
@@ -753,7 +1110,7 @@ index 54dda3d582..ecf2dd9a03 100644
            return { status: 200, body: await deps.authAccounts.list() };
          }
 diff --git a/apps/host/src/web-shim.test.mjs b/apps/host/src/web-shim.test.mjs
-index 2fa702b121..f13f20aad9 100644
+index 855b966b3f..f9006f2f49 100644
 --- a/apps/host/src/web-shim.test.mjs
 +++ b/apps/host/src/web-shim.test.mjs
 @@ -20,7 +20,7 @@ const cleanups = [];
@@ -796,7 +1153,7 @@ index 2fa702b121..f13f20aad9 100644
    assert.ok(streams.length > 0 && streams.every(url => url.startsWith('/cindy/events?')), streams.join());
  });
  
-@@ -166,9 +170,160 @@ test('a prefix that is not a same-origin path is ignored', async () => {
+@@ -166,8 +170,9 @@ test('a prefix that is not a same-origin path is ignored', async () => {
      const b = browser(() => ({}), `window.__CINDY_BASE__ = ${JSON.stringify(value)};${source}`);
      await b.api.auth.getState();
      await b.api.authLogout();
@@ -805,8 +1162,13 @@ index 2fa702b121..f13f20aad9 100644
 +    assert.ok(b.calls.every(c => c.url.startsWith('/api/')), `${String(value)}: ${b.calls.map(c => c.url).join()}`);
 +    assert.ok(b.calls.some(c => c.url === '/api/auth/logout'), String(value));
 +    assert.deepEqual(b.redirects, [], String(value));
-+  }
-+});
+   }
+ });
+ 
+@@ -1159,3 +1164,156 @@ test('a recovery read yields to a newer account and to newer events', async () =
+   assert.deepEqual(page.sidebar(), snapshotOf('owner-b', 2, sidebarOf('b')));
+   assert.equal(reads.length, 4);
+ });
 +
 +test('web sign-in sends renderer actions unchanged, supports captcha and logs out without navigating', async () => {
 +  const challenge = 'https://auth.example.invalid/captcha/turnstile';
@@ -911,7 +1273,7 @@ index 2fa702b121..f13f20aad9 100644
 +    view.input.paste({ preventDefault() { prevented = true; }, clipboardData: { getData: () => url } });
 +    assert.equal(prevented, true);
 +    assert.equal(Boolean(view.input.validationMessage), url !== correct);
-   }
++  }
 +  assert.deepEqual(received, [['dom-ready', undefined], ['did-navigate-in-page', correct]]);
 +});
 +
@@ -920,10 +1282,15 @@ index 2fa702b121..f13f20aad9 100644
 +  const signedIn = { authenticated: true, dataOwnerId: 'next', ownerGeneration: 3, realm: 'global', user: { id: 'next' } };
 +  const initial = Promise.withResolvers();
 +  const profile = Promise.withResolvers();
-+  let reads = 0;
++  let stateCalls = 0;
 +  let stream;
 +  const b = browser(path => {
-+    if (path === '/api/auth/state') return ++reads === 1 ? signedOut : initial.promise;
++    if (path === '/api/auth/state') {
++      stateCalls += 1;
++      if (stateCalls === 1) return signedOut;
++      if (stateCalls === 2) return initial.promise;
++      return signedIn;
++    }
 +    if (path === '/api/profile') return profile.promise;
 +    return [];
 +  }, source, () => new Response(new ReadableStream({ start(controller) { stream = controller; } })));
@@ -931,36 +1298,32 @@ index 2fa702b121..f13f20aad9 100644
 +  b.api.onAuthStateChange(auth => changes.push([auth.ownerGeneration, b.api.maker.claimLegacyModelVisibilityOwner().ownerGeneration]));
 +  const push = async frame => {
 +    stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(frame)}\n\n`));
-+    await new Promise(resolve => setImmediate(resolve));
++    for (let n = 0; n < 40; n++) await Promise.resolve();
 +  };
-+  await new Promise(resolve => setImmediate(resolve));
++  for (let n = 0; n < 40; n++) await Promise.resolve();
 +  const stale = b.api.authInitialize();
 +  const oldStamp = b.api.sidebarSettings.loadSnapshot();
-+  b.api.voiceInput.getDataSnapshot();
 +  await push({ type: 'auth_changed', seq: 1, ...signedIn });
 +  await assert.rejects(b.api.sidebarSettings.setProjectHidden('/work', true, oldStamp));
-+  assert.equal(b.api.sidebarSettings.loadSnapshot().pinnedOrderIsAuthoritative, false);
-+  await push({ type: 'settings_changed', seq: 2, domain: 'sidebar', value: { pinnedOrder: ['new'] } });
-+  profile.resolve({ sidebar: { pinnedOrder: ['old'] }, voiceInput: { history: ['new-voice'] } });
-+  await new Promise(resolve => setImmediate(resolve));
++  profile.resolve({
++    sidebar: { pinnedOrder: ['new'], hiddenProjectKeys: [], hiddenMainViewGhostIds: [] },
++    voiceInput: { settings: { dictionaryEntries: [] }, history: [] },
++  });
++  for (let n = 0; n < 40; n++) await Promise.resolve();
 +  initial.resolve(signedOut);
 +  assert.equal((await stale).ownerGeneration, 3);
 +  assert.deepEqual(changes, [[2, 2], [3, 3]]);
 +  assert.equal(b.window.__cindyBoot.auth.realm, 'global');
 +  assert.equal(b.window.__cindyBoot.auth.ownerId, 'next');
 +  assert.equal(b.api.sidebarSettings.loadSnapshot().pinnedOrder[0], 'new');
-+  assert.equal(b.api.voiceInput.getDataSnapshot().history[0], 'new-voice');
-+  await push({ type: 'auth_changed', seq: 3, ...signedOut, ownerGeneration: 4 });
-+  await push({ type: 'auth_changed', seq: 4, ...signedIn });
++  await push({ type: 'auth_changed', seq: 2, ...signedOut, ownerGeneration: 4 });
++  await push({ type: 'auth_changed', seq: 3, ...signedIn });
 +  assert.equal(b.api.sidebarSettings.loadSnapshot().pinnedOrder.length, 0);
-+  assert.equal(b.api.voiceInput.getDataSnapshot().history.length, 0);
 +  assert.deepEqual(changes.at(-1), [4, 4]);
 +  assert.equal(b.window.__cindyBoot.auth.ownerId, null);
- });
- 
- test('installation and business confirmations use the authenticated Host routes', async () => {
++});
 diff --git a/apps/web/shim.js b/apps/web/shim.js
-index f3daf557b4..d603e43c61 100644
+index 46399ec684..609fba222b 100644
 --- a/apps/web/shim.js
 +++ b/apps/web/shim.js
 @@ -75,7 +75,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
@@ -972,101 +1335,96 @@ index f3daf557b4..d603e43c61 100644
    installAnalyticsRegionGuard({
      target: window,
      eventUrlByRegion: TAPDB_EVENT_URL_BY_REGION,
-@@ -91,17 +91,90 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -89,10 +89,11 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     sidebar: boot.sidebar ?? { pinnedOrder: [], hiddenProjectKeys: [], hiddenMainViewGhostIds: [] },
+     voiceInput: boot.voiceInput ?? { settings: {}, history: [] },
    };
-   const ownerStamp = () => ({
-     dataOwnerId: boot.auth?.ownerId ?? null,
--    ownerGeneration: 1,
-+    ownerGeneration: boot.auth?.ownerGeneration ?? 0,
-   });
-+  const sameOwner = (a, b) => (a.dataOwnerId ?? null) === (b.dataOwnerId ?? null)
-+    && (a.ownerGeneration ?? 0) === (b.ownerGeneration ?? 0);
-+  let ownerSettingsReady = true;
-+  let profileLoad = null;
-+  let settingsChanged = false;
+-  let ownerGeneration = 1;
+-  let ownerGenerationKnown = false;
++  let ownerGeneration = Number.isInteger(boot.auth?.ownerGeneration) ? boot.auth.ownerGeneration : 1;
++  let ownerGenerationKnown = Number.isInteger(boot.auth?.ownerGeneration);
+   let ownerDataStale = false;
+   let ownerRead = null;
 +  let latestAuth = null;
-+  function invalidateOwnerSnapshots() {
-+    for (const path of ['sidebarSettings.loadSnapshot', 'voiceInput.getDataSnapshot', 'maker.claimLegacyModelVisibilityOwner',
-+      'authHasPersistedSessionHintSync', 'ghosts.listSync']) syncSnapshots.delete(`${path}\u0000[]`);
-+  }
-+  function notifySidebarChanged() {
-+    const stamp = ownerStamp();
-+    const sidebar = settingsMirror.sidebar;
-+    emit('sidebarSettings.onPinnedOrderChanged', sidebar.pinnedOrder ?? [], stamp);
-+    emit('sidebarSettings.onHiddenProjectKeysChanged', sidebar.hiddenProjectKeys ?? [], stamp);
-+    emit('sidebarSettings.onHiddenMainViewGhostIdsChanged', sidebar.hiddenMainViewGhostIds ?? [], stamp);
-+  }
-+  async function applyAuthState(auth, publish, signal) {
-+    const changed = !sameOwner(ownerStamp(), auth);
-+    latestAuth = auth;
-+    boot.auth = { user: auth.user, ownerId: auth.dataOwnerId ?? null, ownerGeneration: auth.ownerGeneration ?? 0,
-+      realm: auth.authenticated === true ? auth.realm ?? null : null };
-+    if (changed) {
-+      profileLoad?.abort.abort();
-+      profileLoad = null;
+   const ownerReadFailures = new Set();
+   const ownerStamp = () => ({
+     dataOwnerId: window.__cindyBoot?.auth?.ownerId ?? null,
+@@ -176,31 +177,54 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+     ownerRead = { stamp, again: false };
+     void readOwnerData(ownerRead);
+   }
+-  function applyAuthState(state) {
++  function applyAuthState(state, publish = true) {
++    if (ownerGenerationKnown && Number.isInteger(state?.ownerGeneration) && state.ownerGeneration < ownerGeneration) return;
++    latestAuth = state;
+     const previous = ownerStamp();
+-    (window.__cindyBoot ??= {}).auth = { user: state.user, ownerId: state.dataOwnerId, realm: signedInRealm(state) };
+-    if (Number.isInteger(state.ownerGeneration)) ownerGeneration = state.ownerGeneration;
++    if (Number.isInteger(state?.ownerGeneration)) ownerGeneration = state.ownerGeneration;
++    (window.__cindyBoot ??= {}).auth = {
++      user: state?.user ?? null,
++      ownerId: state?.dataOwnerId ?? null,
++      ownerGeneration,
++      realm: signedInRealm(state),
++    };
+     const owner = ownerStamp();
+     const ownerChanged = previous.dataOwnerId !== owner.dataOwnerId;
+     const stampChanged = ownerChanged || previous.ownerGeneration !== owner.ownerGeneration;
+     const sessionReplaced = ownerChanged || (stampChanged && ownerGenerationKnown);
+-    if (Number.isInteger(state.ownerGeneration)) ownerGenerationKnown = true;
++    if (Number.isInteger(state?.ownerGeneration)) ownerGenerationKnown = true;
+     if (stampChanged) {
+       ownerRead = null;
+       syncSnapshots.delete('sidebarSettings.loadSnapshot\u0000[]');
+       syncSnapshots.delete('maker.claimLegacyModelVisibilityOwner\u0000[]');
+     }
+     if (ownerChanged) {
 +      window.__hostEvents = [];
-+      ownerSettingsReady = !auth.dataOwnerId;
-+      settingsChanged = true;
-+      settingsMirror.sidebar = STATIC.sidebarSettings;
-+      settingsMirror.voiceInput = { settings: {}, history: [] };
-+      invalidateOwnerSnapshots();
+       settingsMirror.sidebar = {};
+       settingsMirror.voiceInput = null;
+       ownerDataStale = false;
+       ownerReadFailures.clear();
+       syncSnapshots.delete('voiceInput.getDataSnapshot\u0000[]');
++      syncSnapshots.delete('authHasPersistedSessionHintSync\u0000[]');
++      syncSnapshots.delete('ghosts.listSync\u0000[]');
 +      capabilitiesCache = new Map();
 +      ghostsCache = [];
-+      if (auth.dataOwnerId) void loadGhosts();
-+    }
-+    if (!ownerSettingsReady) {
-+      if (!profileLoad) {
-+        const load = { abort: new AbortController(), sidebar: null };
-+        profileLoad = load;
-+        load.promise = requestHost('/api/profile', null, 'POST', load.abort.signal).then(profile => {
-+          if (profileLoad !== load) return;
-+          settingsMirror.sidebar = load.sidebar ?? profile.sidebar ?? STATIC.sidebarSettings;
-+          settingsMirror.voiceInput = profile.voiceInput ?? settingsMirror.voiceInput;
-+          ownerSettingsReady = true;
-+          invalidateOwnerSnapshots();
-+        }).catch(error => {
-+          if (!load.abort.signal.aborted) throw error;
-+        }).finally(() => { if (profileLoad === load) profileLoad = null; });
-+      }
-+      await profileLoad.promise;
-+    }
-+    if (!publish || signal?.aborted || latestAuth !== auth) return;
-+    emit('onAuthStateChange', auth);
-+    if (settingsChanged) {
-+      settingsChanged = false;
-+      notifySidebarChanged();
-+      emit('voiceInput.onDataChanged', settingsMirror.voiceInput);
-+    }
-+  }
++      if (owner.dataOwnerId) void loadGhosts();
+     }
+-    emit('onAuthStateChange', state);
++    if (publish) emit('onAuthStateChange', state);
+     if (stampChanged) publishSidebar();
+     if (sessionReplaced || ownerDataStale) refreshOwnerData();
+   }
 +  async function readAuthState(publish = false, signal) {
 +    const previous = latestAuth;
 +    const auth = await requestHost('/api/auth/state', null, 'POST', signal);
 +    if (signal?.aborted) return;
-+    if (previous === latestAuth || auth.ownerGeneration > ownerStamp().ownerGeneration) {
-+      await applyAuthState(auth, publish, signal);
-+    } else if (profileLoad) {
-+      await profileLoad.promise;
-+    }
-+    return latestAuth;
++    const stale = previous !== latestAuth
++      && ownerGenerationKnown
++      && (!Number.isInteger(auth?.ownerGeneration) || auth.ownerGeneration < ownerGeneration);
++    if (!stale) applyAuthState(auth, publish);
++    return latestAuth ?? auth;
 +  }
-   const pinnedOrder = () => Array.from(settingsMirror.sidebar.pinnedOrder ?? []);
    function saveSidebar(change) {
--    return rpc('/settings/sidebar/set', { value: { ...change, dataOwnerId: ownerStamp().dataOwnerId } }).then((saved) => {
-+    const stamp = ownerStamp();
-+    return rpc('/settings/sidebar/set', { value: { ...change, dataOwnerId: stamp.dataOwnerId } }).then((saved) => {
-+      requireOwner(stamp);
-       if (saved && typeof saved === 'object') settingsMirror.sidebar = saved;
+     const stamp = ownerStamp();
+     const generationKnown = ownerGenerationKnown;
+@@ -214,8 +238,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
        return settingsMirror.sidebar;
      });
    }
 -  function requireOwner() {
+-    if (!ownerStamp().dataOwnerId) throw new Error('sidebar settings require an active account');
 +  function requireOwner(expected) {
-     if (!ownerStamp().dataOwnerId) throw new Error('sidebar settings require an active account');
-+    if (!ownerSettingsReady || (expected && !sameOwner(expected, ownerStamp()))) throw new Error('sidebar settings owner changed');
++    const current = ownerStamp();
++    if (!current.dataOwnerId) throw new Error('sidebar settings require an active account');
++    if (expected && (ownerGenerationKnown ? !sameOwner(expected, current) : expected.dataOwnerId !== current.dataOwnerId)) {
++      throw new Error('sidebar settings owner changed');
++    }
    }
  
    function typedHostError(detail) {
-@@ -140,6 +213,131 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -254,6 +282,132 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
  
    const rpc = (path, args) => requestHost(`/api${path}`, args);
    const hostChannels = createHostChannelHandlers(requestHost);
@@ -1191,14 +1549,15 @@ index f3daf557b4..d603e43c61 100644
 +  }
 +  async function logout() {
 +    endLoginOperation();
-+    await hostChannels['auth.logout']();
++    const result = await hostChannels['auth.logout']();
 +    eventConnection?.reconnect();
 +    await readAuthState(true);
++    return result;
 +  }
  
    const STATIC = Object.freeze({
      remoteDesktopState: Object.freeze({ enabled: false, active: null }),
-@@ -341,17 +539,17 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -458,17 +612,17 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      },
      'maker.getCapabilities': (args) => {
        const key = String(args?.[0] ?? '');
@@ -1221,27 +1580,7 @@ index f3daf557b4..d603e43c61 100644
      },
      'maker.input.getProjection': (args) => {
        if (window.__noProjection === true) return Promise.reject(new Error('projection disabled for diagnosis'));
-@@ -396,9 +594,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-     'maker.setThinkingEnabled': (args) => rpc('/sessions/set-thinking-enabled', { sessionId: args?.[0], enabled: args?.[1] }),
-     'maker.listDesktopCommands': () => ({ success: true, commands: STATIC.emptyList }),
-     'maker.claimLegacyModelVisibilityOwner': () => ({
--      dataOwnerId: window.__cindyBoot?.auth?.ownerId ?? null,
--      ownerGeneration: 1,
--      canWriteOwnerScoped: Boolean(window.__cindyBoot?.auth?.ownerId),
-+      ...ownerStamp(),
-+      canWriteOwnerScoped: Boolean(boot.auth?.ownerId),
-       claimed: false,
-       claimedByOtherOwner: false,
-       canInitialize: false,
-@@ -421,7 +618,6 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-     'voiceInput.getHistory': () => STATIC.emptyList,
-     'voiceInput.getHistoryForRefinement': () => STATIC.emptyList,
-     'voiceInput.getModelSelection': () => STATIC.voiceModelSelection,
--    'voiceInput.onDataChanged': () => () => {},
-     'accessibilitySupport.getSync': () => false,
-     'ghosts.unreadSync': () => STATIC.ghostsUnread,
-     'ghosts.recentUsageSync': () => STATIC.ghostRecentUsage,
-@@ -468,8 +664,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -585,8 +739,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'localDb.ensureReady': () => ({ ready: true }),
      'authEnterLocal': () => unsupported('authEnterLocal'),
      'authExitLocal': () => routes['authInitialize'](),
@@ -1256,14 +1595,7 @@ index f3daf557b4..d603e43c61 100644
      'authRefresh': () => hostChannels['auth.refresh'](),
      'checkEnvironment': () => {
        const harness = window.__cindyBoot?.harness ?? {};
-@@ -543,20 +743,20 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-     'ghosts.recommendationsSync': () => STATIC.ghostRecommendations,
-     'sidebarSettings.loadSnapshot': () => ({
-       ...ownerStamp(),
--      pinnedOrderIsAuthoritative: true,
-+      pinnedOrderIsAuthoritative: ownerSettingsReady,
-       pinnedOrder: pinnedOrder(),
-       hiddenProjectKeys: Array.from(settingsMirror.sidebar.hiddenProjectKeys ?? []),
+@@ -669,14 +827,14 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
        hiddenMainViewGhostIds: Array.from(settingsMirror.sidebar.hiddenMainViewGhostIds ?? []),
      }),
      'sidebarSettings.mutatePinnedOrder': async (args) => {
@@ -1280,7 +1612,7 @@ index f3daf557b4..d603e43c61 100644
        const projectKey = typeof args?.[0] === 'string' ? args[0] : '';
        const hidden = args?.[1] === true;
        if (!projectKey) return false;
-@@ -565,7 +765,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -685,7 +843,7 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
        return hidden;
      },
      'sidebarSettings.setMainViewHidden': async (args) => {
@@ -1289,7 +1621,7 @@ index f3daf557b4..d603e43c61 100644
        const ghostId = typeof args?.[0] === 'string' ? args[0] : '';
        const hidden = args?.[1] === true;
        if (!ghostId) return Array.from(settingsMirror.sidebar.hiddenMainViewGhostIds ?? []);
-@@ -660,9 +860,9 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -780,9 +938,9 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      'authListAccounts': () => accountSwitcherSnapshot(),
      'authSyncAccounts': () => accountSwitcherSnapshot(),
      'authSwitchAccount': () => unsupported('authSwitchAccount'),
@@ -1302,58 +1634,28 @@ index f3daf557b4..d603e43c61 100644
      'authGetAccountDeletionAvailability': () => ({ success: true, value: { available: false, reason: 'not_supported' } }),
      'authRequestAccountDeletionChallenge': () => ({ success: false, code: 'NOT_SUPPORTED' }),
      'authConfirmAccountDeletion': () => ({ success: false, code: 'NOT_SUPPORTED' }),
-@@ -923,29 +1123,23 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-   };
- 
-   let eventConnection = null;
--  const signedInRealm = (state) => (state?.authenticated === true ? state.realm ?? null : null);
-   let connectionState = { status: 'connecting', connection: 0, recovery: 0 };
-   function ensureEventStream() {
-     if (eventConnection) return;
-     eventConnection = startHostEventStream({
+@@ -1052,10 +1210,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
        confirmations: true,
        open: (query, signal) => fetch(withBase(`/events${query}`), { credentials: 'same-origin', signal }),
--      beforeEvents: async (signal) => {
+       beforeEvents: async (signal) => {
 -        const auth = await requestHost('/api/auth/state', null, 'POST', signal);
 -        if (signal.aborted) return;
--        (window.__cindyBoot ??= {}).auth = { user: auth.user, ownerId: auth.dataOwnerId, realm: signedInRealm(auth) };
--        emit('onAuthStateChange', auth);
--      },
-+      beforeEvents: signal => readAuthState(true, signal),
+         ownerRead = null;
+-        applyAuthState(auth);
++        await readAuthState(true, signal);
+       },
        onState: (state) => {
-         connectionState = state;
+         const lostEvents = state.recovery > 1 && state.recovery !== connectionState.recovery && state.reason !== 'legacy';
+@@ -1064,6 +1220,8 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
          emit('hostConnection.onStateChanged', state);
        },
        onEvent: (parsed) => {
-+        if (parsed.type === 'auth_changed' && parsed.ownerGeneration < ownerStamp().ownerGeneration) return;
++        if (parsed.type === 'auth_changed' && ownerGenerationKnown
++          && Number.isInteger(parsed.ownerGeneration) && parsed.ownerGeneration < ownerGeneration) return;
          (window.__hostEvents ??= []).push(parsed);
          if (window.__hostEvents.length > 200) window.__hostEvents.shift();
          if (parsed.type === 'auth_changed') {
--          (window.__cindyBoot ??= {}).auth = { user: parsed.user, ownerId: parsed.dataOwnerId, realm: signedInRealm(parsed) };
--          emit('onAuthStateChange', parsed);
-+          void applyAuthState(parsed, true).catch(() => eventConnection?.reconnect());
-         } else if (parsed.type === 'interaction_request') {
-           emit('maker.onInteractionRequest', { sessionId: parsed.sessionId, request: parsed.request });
-         } else if (parsed.type === 'interaction_dismissed') {
-@@ -988,13 +1182,10 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
-             settingsMirror.appShortcuts = parsed.value;
-             emit('appShortcuts.onChanged', parsed.value);
-           } else if (parsed.domain === 'sidebar') {
--            settingsMirror.sidebar = parsed.value;
--            syncSnapshots.delete('sidebarSettings.loadSnapshot\u0000[]');
--            if (Array.isArray(parsed.value?.pinnedOrder)) {
--              emit('sidebarSettings.onPinnedOrderChanged', parsed.value.pinnedOrder, ownerStamp());
--            }
--            if (Array.isArray(parsed.value?.hiddenProjectKeys)) {
--              emit('sidebarSettings.onHiddenProjectKeysChanged', parsed.value.hiddenProjectKeys, ownerStamp());
-+            if (profileLoad) profileLoad.sidebar = parsed.value;
-+            else if (ownerSettingsReady && ownerStamp().dataOwnerId) {
-+              settingsMirror.sidebar = parsed.value;
-+              notifySidebarChanged();
-             }
-           }
-         } else if (parsed.type === 'appearance_changed') {
-@@ -1064,15 +1255,15 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -1190,15 +1348,15 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
  
    const syncSnapshots = new Map();
    let ghostsCache = null;
@@ -1378,7 +1680,7 @@ index f3daf557b4..d603e43c61 100644
  
    const VALUE_CHANNELS = Object.freeze({
      'hostConnection.client': 'browser',
-@@ -1170,7 +1361,12 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
+@@ -1296,7 +1454,11 @@ import { installAnalyticsRegionGuard } from './analytics-region-guard.js';
      };
      window.addEventListener('pagehide', event => { if (!event.persisted) pairing.close(); });
    }
@@ -1386,14 +1688,104 @@ index f3daf557b4..d603e43c61 100644
 +  window.addEventListener('pagehide', event => {
 +    if (event.persisted) return;
 +    endLoginOperation();
-+    profileLoad?.abort.abort();
 +    eventConnection?.stop();
 +  });
    window.addEventListener('pageshow', event => { if (event.persisted) eventConnection?.reconnect(); });
    ensureEventStream();
    void pending;
+diff --git a/packages/auth-client/src/client.ts b/packages/auth-client/src/client.ts
+index 6e8c4fc13a..ae57a11a3c 100644
+--- a/packages/auth-client/src/client.ts
++++ b/packages/auth-client/src/client.ts
+@@ -15,6 +15,7 @@ import {
+   type ContactChangeTicket,
+   accountTokenPairSchema,
+   authRegionSchema,
++  desktopAuthorizationPollSchema,
+   loginOutcomeSchema,
+   recognizeLoginMethods,
+   meResponseSchema,
+@@ -33,6 +34,7 @@ import {
+   type AuthMe,
+   type AuthTokenPair,
+   type AuthRegion,
++  type DesktopAuthorizationPoll,
+   type LoginMethod,
+   type LoginOutcome,
+   type ProviderConfig,
+@@ -145,6 +147,7 @@ export function retryAfterDeadline(response: Pick<AuthFetchResponse, "headers">)
+     : undefined;
+ }
+ 
++const DESKTOP_AUTHORIZATION_POLL_TIMEOUT_MS = 30_000;
+ const QR_LOGIN_POLL_TIMEOUT_MS = 15_000;
+ 
+ const errorResponseSchema = z.object({
+@@ -294,6 +297,21 @@ export class CindyAuthClient {
+     });
+   }
+ 
++  pollDesktopAuthorization(
++    pollSecret: string,
++    options: { signal?: AbortSignal } = {},
++  ): Promise<DesktopAuthorizationPoll> {
++    return this.request(
++      "/api/auth/desktop/callback/poll",
++      desktopAuthorizationPollSchema,
++      { pollSecret, deviceId: this.options.deviceId },
++      {
++        timeoutMs: DESKTOP_AUTHORIZATION_POLL_TIMEOUT_MS,
++        signal: options.signal,
++      },
++    );
++  }
++
+   exchangeNativeSocial(
+     provider: SocialProvider,
+     credential:
+diff --git a/packages/auth-client/src/index.ts b/packages/auth-client/src/index.ts
+index 74d1a69418..92007714e9 100644
+--- a/packages/auth-client/src/index.ts
++++ b/packages/auth-client/src/index.ts
+@@ -62,6 +62,7 @@ export {
+   captchaConfigSchema,
+   captchaRequiredActionForVerificationKind,
+   captchaRequiredActionSchema,
++  desktopAuthorizationPollSchema,
+   loginMethodSchema,
+   loginOutcomeSchema,
+   recognizeLoginMethods,
+@@ -105,6 +106,7 @@ export type {
+   AuthRegion,
+   AuthSuccess,
+   AuthTokenPair,
++  DesktopAuthorizationPoll,
+   LoginMethod,
+   LoginOutcome,
+   OrgSplashConfig,
+diff --git a/packages/auth-client/src/types.ts b/packages/auth-client/src/types.ts
+index d79ff7df3c..511124aa11 100644
+--- a/packages/auth-client/src/types.ts
++++ b/packages/auth-client/src/types.ts
+@@ -355,6 +355,16 @@ export type ContactChangeTarget =
+   | { type: "phone"; phone: string }
+   | { type: "email"; email: string };
+ 
++export const desktopAuthorizationPollSchema = z.discriminatedUnion("status", [
++  z.object({ status: z.literal("pending") }),
++  z.object({ status: z.literal("ok"), code: z.string().min(1) }),
++  z.object({ status: z.literal("error"), error: z.string().min(1) }),
++  z.object({ status: z.literal("expired") }),
++]);
++export type DesktopAuthorizationPoll = z.infer<
++  typeof desktopAuthorizationPollSchema
++>;
++
+ export type AuthClientType = "desktop" | "mobile" | "web";
+ export type VerificationKind = "email" | "phone";
+ export type SsoVerificationChannel = "email" | "sms";
 diff --git a/scripts/__tests__/host-server-hold-classification.test.mjs b/scripts/__tests__/host-server-hold-classification.test.mjs
-index 86744130fd..76efd57a19 100644
+index 6bbaf8f527..deaace1794 100644
 --- a/scripts/__tests__/host-server-hold-classification.test.mjs
 +++ b/scripts/__tests__/host-server-hold-classification.test.mjs
 @@ -17,6 +17,7 @@ test('every path server.mjs answers itself is classified for a desktop hold', ()

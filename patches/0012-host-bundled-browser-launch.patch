@@ -1,11 +1,13 @@
+# Local patch 0012 (adapted to upstream v0.1.214 / e02595f002; wire pluginChromium.executablePath into managedLaunch)
 # Upstream issue: TBD (wire packaged Chromium into createHostPlatformTools managedLaunch and headless Linux fallback)
-# Removal: delete once upstream apps/host/src/main.ts passes bundled chromiumExecutable to createHostPlatformTools with headless Linux support.
+# Removal:        Delete once upstream apps/host/src/main.ts passes bundled pluginChromium.executablePath to
+#                 createHostPlatformTools with headless Linux support.
 
 diff --git a/apps/host/src/main.ts b/apps/host/src/main.ts
-index fbb427b030..c86a064693 100644
+index c36f659934..5583e65136 100644
 --- a/apps/host/src/main.ts
 +++ b/apps/host/src/main.ts
-@@ -15,7 +15,7 @@ import { reconcileDeletedTaskViewState } from '../../desktop/src/main/mcp-apps/v
+@@ -29,7 +29,7 @@ import { reconcileDeletedTaskViewState } from '../../desktop/src/main/mcp-apps/v
  import { clientMigrationContract } from './client-migration-contract.mjs';
  import { runLegacyPluginMigrationPreflight } from './plugins/legacy-approvals.js';
  import { createRightSidebarTabsService } from '../../desktop/src/main/localDb/ipc/rightSidebarTabs.js';
@@ -14,16 +16,16 @@ index fbb427b030..c86a064693 100644
  import { readHostDeviceName, readHostMachineStatus } from './platform/machine-status.js';
  import { createHostCodexRuntime, createHostSubscriptionFastPolicies } from './agent/codex-runtime.js';
  import type { EngineKind } from '@cindy/maker-core';
-@@ -2070,6 +2070,7 @@ async function ensureRuntime(ownerId: string): Promise<void> {
+@@ -2425,6 +2425,7 @@ async function ensureRuntime(ownerId: string): Promise<void> {
      publish: (channel, payload) => eventHub.publish({ type: 'plugin_push', channel, payload, ownerStamp: getActiveDataOwnerPushStamp() }),
    });
    platformTools = createHostPlatformTools({ profileDir: dataDir, client: platformClient,
-+    managedLaunch: resolveHostManagedBrowserLaunch({ chromiumExecutable }),
++    managedLaunch: resolveHostManagedBrowserLaunch({ chromiumExecutable: pluginChromium.executablePath }),
      assertCurrent: plugins.assertCurrent,
      secretIo: providerConfig.recipeSecretIo,
      browserExtensions: plugins.browserExtensions,
 diff --git a/apps/host/src/platform/tools.test.mjs b/apps/host/src/platform/tools.test.mjs
-index 56d786248f..437da90661 100644
+index b8ab0962a7..13006563a2 100644
 --- a/apps/host/src/platform/tools.test.mjs
 +++ b/apps/host/src/platform/tools.test.mjs
 @@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
@@ -51,7 +53,7 @@ index 56d786248f..437da90661 100644
  const require = createRequire(new URL('../../../desktop/package.json', import.meta.url));
  const { Client } = require('@modelcontextprotocol/sdk/client/index.js');
  const { InMemoryTransport } = require('@modelcontextprotocol/sdk/inMemory.js');
-@@ -247,3 +256,99 @@ for (const frozen of [false, true]) for (const probe of [false, true]) {
+@@ -268,3 +277,99 @@ for (const frozen of [false, true]) for (const probe of [false, true]) {
      assert.equal(dispatched, 0);
    });
  }
@@ -152,7 +154,7 @@ index 56d786248f..437da90661 100644
 +  if (process.platform === 'linux') assert.equal(args.includes('--disable-dev-shm-usage'), true);
 +});
 diff --git a/apps/host/src/platform/tools.ts b/apps/host/src/platform/tools.ts
-index 60476ef78d..43b635b2cf 100644
+index ce4ffc8054..e11ba5d75a 100644
 --- a/apps/host/src/platform/tools.ts
 +++ b/apps/host/src/platform/tools.ts
 @@ -1,5 +1,6 @@
