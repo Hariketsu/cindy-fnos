@@ -4,20 +4,30 @@ import http from 'node:http';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { createAdapter, injectIndex } from '../lib/adapter.mjs';
+import { ROUTES, matchRoute } from '../lib/routes.mjs';
 import { request, startFakeHost, tempDir, GATEWAY_HEADERS } from './helpers.mjs';
 
 const PREFIX = '/app/cindy';
 
-function policy(res) {
-  const entries = res.headers['content-security-policy'].split(';').map(d => d.trim().split(/\s+/));
+function parsePolicy(raw) {
+  const entries = raw.split(';').map(d => d.trim()).filter(Boolean).map(d => d.split(/\s+/));
   const csp = Object.fromEntries(entries.map(([name, ...values]) => [name, values.join(' ')]));
   assert.equal(entries.length, Object.keys(csp).length, 'duplicate directives are ignored by browsers');
+  return csp;
+}
+
+function policy(res) {
+  const all = res.headers['content-security-policy'].split(/,\s*/);
+  const csp = parsePolicy(all[0]);
   assert.equal(csp['default-src'], "'none'");
   assert.equal(csp['frame-ancestors'], "'self'");
   assert.equal(csp['object-src'], "'none'");
   assert.equal(csp['base-uri'], "'self'");
   assert.equal(csp['form-action'], "'self'");
   assert.equal(res.headers['x-frame-options'], 'SAMEORIGIN');
+  for (const hostPolicy of all.slice(1)) {
+    assert.doesNotMatch(hostPolicy, /\bframe-ancestors\b/i, 'Host frame-ancestors must never block fnOS iframe');
+  }
   return csp;
 }
 
@@ -34,19 +44,42 @@ function adapterPagePolicy(res, scripted = false) {
   return nonce;
 }
 
-test('injection preserves a Host base and nonce, follows a deferred shim and is idempotent', () => {
-  const base = `<script nonce="abc">window.__CINDY_BASE__ = '${PREFIX}';</script>`;
-  const other = `<script data-example=' src="/shim.js"' src="${PREFIX}/assets/app.js"></script>`;
+test('injection rewrites /boot.js and /shim.js, injects external base before both, preserves nonce/defer, and is idempotent', () => {
+  const boot = '<script nonce="abc" src="/boot.js?v=214"></script>';
+  const other = `<script data-example=' src="/shim.js" src="/boot.js"' src="${PREFIX}/assets/app.js"></script>`;
   const shim = '<script defer nonce="abc" src="/shim.js"></script>';
   const inject = html => injectIndex(html, PREFIX, ['/_fnos/fnos-bridge.js']);
-  const html = inject(base + other + shim);
-  assert.ok(html.startsWith(base + other + shim.replace('/shim.js', `${PREFIX}/shim.js`)), html);
+
+  // Standard v0.1.214 Host layout: /boot.js followed by /shim.js, no inline scripts injected.
+  const comment = '<!-- <script src="/boot.js"></script><script src="/shim.js"></script> -->';
+  const html = inject(`${comment}${boot}${other}${shim}`);
+  const expectedBase = `<script nonce="abc" src="${PREFIX}/_fnos/base.js"></script>`;
+  assert.ok(html.startsWith(comment + expectedBase + boot.replace('/boot.js', `${PREFIX}/boot.js`) + other + shim.replace('/shim.js', `${PREFIX}/shim.js`)), html);
+  assert.doesNotMatch(html, /window\.__CINDY_BASE__/);
   const extra = html.slice(html.lastIndexOf('<script'));
   assert.match(extra, /\bdefer\b/);
   assert.match(extra, /nonce="abc"/);
   assert.ok(extra.includes(`src="${PREFIX}/_fnos/fnos-bridge.js"`));
   assert.equal(inject(html), html);
-  assert.match(inject(shim), /<script nonce="abc">window\.__CINDY_BASE__=/);
+
+  // Shim-only layout still gets an external base script before /shim.js (never inline).
+  const shimOnly = inject(shim);
+  assert.match(shimOnly, new RegExp(`<script nonce="abc" defer src="${PREFIX}/_fnos/base\\.js"></script>`));
+  assert.doesNotMatch(shimOnly, /window\.__CINDY_BASE__/);
+  assert.equal(inject(shimOnly), shimOnly);
+
+  // An existing Host base script (external or inline) is preserved without duplicating /_fnos/base.js.
+  const existingBase = `<script nonce="abc" src="${PREFIX}/_fnos/base.js"></script>`;
+  assert.equal(inject(existingBase + boot + shim).split('/_fnos/base.js').length, 2);
+  const inlineBase = `<script nonce="abc">window.__CINDY_BASE__ = '${PREFIX}';</script>`;
+  assert.ok(!inject(inlineBase + boot + shim).includes('/_fnos/base.js'));
+});
+
+test('ROUTES explicitly includes GET/HEAD /boot.js and rejects POST /boot.js', () => {
+  assert.ok(ROUTES.some(r => r.exact === '/boot.js' && r.methods.includes('GET') && r.methods.includes('HEAD')));
+  assert.ok(matchRoute('GET', '/boot.js'));
+  assert.ok(matchRoute('HEAD', '/boot.js'));
+  assert.equal(matchRoute('POST', '/boot.js'), null);
 });
 
 async function startAdapter(options) {
@@ -221,20 +254,56 @@ describe('adapter with a fixed Host port', () => {
     assert.equal(moved.headers.location, `${PREFIX}/assets/app.js`);
   });
 
-  test('renderer CSP permits Host boot, Vite, styles, fonts, images and workers with same-origin connections', async () => {
+  test('renderer CSP disallows inline scripts, strips Host frame-ancestors none, and permits wasm and blob fetches', async () => {
     const res = await request(ctx.socketPath, { path: `${PREFIX}/index.html` });
     assert.equal(res.status, 200);
-    assert.match(res.body, /<script>window\.__cindyBoot=/);
-    assert.match(res.body, /<script>window\.__CINDY_BASE__=/);
+    assert.ok(res.body.includes(`<script src="${PREFIX}/_fnos/base.js"></script><script src="${PREFIX}/boot.js"></script><script src="${PREFIX}/shim.js"></script>`), res.body);
+    assert.doesNotMatch(res.body, /<script(?![^>]*\bsrc=)/i, 'index.html must not contain inline scripts under HOST_WEB_APP_CSP');
     const csp = policy(res);
-    assert.equal(csp['script-src'], "'self' 'unsafe-inline'");
+    assert.equal(csp['script-src'], "'self' 'wasm-unsafe-eval'");
     assert.equal(csp['script-src-attr'], "'none'");
     assert.equal(csp['style-src'], "'self' 'unsafe-inline'");
     assert.equal(csp['img-src'], "'self' data: blob: https:");
     assert.equal(csp['font-src'], "'self' data:");
     assert.equal(csp['worker-src'], "'self' blob:");
     assert.equal(csp['frame-src'], "'self' blob:");
-    assert.equal(csp['connect-src'], "'self'");
+    assert.equal(csp['connect-src'], "'self' blob:");
+    assert.equal(res.headers['content-security-policy'].match(/frame-ancestors/gi)?.length, 1);
+  });
+
+  test('serves /_fnos/base.js with strict script headers and admin gate, and proxies /boot.js with Sec-Fetch-Site', async () => {
+    const baseRes = await request(ctx.socketPath, { path: `${PREFIX}/_fnos/base.js` });
+    assert.equal(baseRes.status, 200);
+    assert.equal(baseRes.headers['content-type'], 'application/javascript; charset=utf-8');
+    assert.equal(baseRes.headers['x-content-type-options'], 'nosniff');
+    assert.equal(baseRes.headers['cache-control'], 'no-store');
+    assert.equal(baseRes.headers['cross-origin-resource-policy'], 'same-origin');
+    assert.equal(baseRes.body, `window.__CINDY_BASE__="${PREFIX}";\n`);
+
+    const baseHead = await request(ctx.socketPath, { method: 'HEAD', path: `${PREFIX}/_fnos/base.js` });
+    assert.equal(baseHead.status, 200);
+    assert.equal(baseHead.body, '');
+    assert.equal(Number(baseHead.headers['content-length']), Buffer.byteLength(baseRes.body));
+
+    assert.equal((await request(ctx.socketPath, { path: `${PREFIX}/_fnos/base.js`, headers: { 'x-trim-isadmin': 'false' } })).status, 403);
+    assert.equal((await request(ctx.socketPath, { method: 'POST', path: `${PREFIX}/_fnos/base.js`, body: '' })).status, 404);
+
+    host.seen.length = 0;
+    const bootRes = await request(ctx.socketPath, { path: `${PREFIX}/boot.js`, headers: { 'sec-fetch-site': 'same-origin' } });
+    assert.equal(bootRes.status, 200);
+    assert.match(bootRes.headers['content-type'], /javascript/);
+    assert.equal(bootRes.headers['cross-origin-resource-policy'], 'same-origin');
+    assert.match(bootRes.body, /^window\.__cindyBoot=/);
+    assert.equal(host.seen[0].path, '/boot.js');
+    assert.equal(host.seen[0].headers['sec-fetch-site'], 'same-origin');
+    assert.equal(host.seen[0].headers.authorization, 'Bearer token-1');
+
+    const bootHead = await request(ctx.socketPath, { method: 'HEAD', path: `${PREFIX}/boot.js`, headers: { 'sec-fetch-site': 'same-origin' } });
+    assert.equal(bootHead.status, 200);
+    assert.equal(bootHead.body, '');
+
+    const crossSiteBoot = await request(ctx.socketPath, { path: `${PREFIX}/boot.js`, headers: { 'sec-fetch-site': 'cross-site' } });
+    assert.equal(crossSiteBoot.status, 403);
   });
 
   test('proxied API responses do not grant inline script execution', async () => {
@@ -274,10 +343,11 @@ describe('adapter with a fixed Host port', () => {
     adapterPagePolicy(res);
   });
 
-  test('injects base and prefixed shim into index.html', async () => {
+  test('injects external base and prefixed boot and shim into index.html', async () => {
     const res = await request(ctx.socketPath, { path: `${PREFIX}/`, headers: { accept: 'text/html' } });
     assert.equal(res.status, 200);
-    assert.ok(res.body.includes(`<script>window.__CINDY_BASE__="${PREFIX}";</script><script src="${PREFIX}/shim.js"></script>`), res.body);
+    assert.ok(res.body.includes(`<script src="${PREFIX}/_fnos/base.js"></script><script src="${PREFIX}/boot.js"></script><script src="${PREFIX}/shim.js"></script>`), res.body);
+    assert.ok(!res.body.includes('src="/boot.js"'));
     assert.ok(!res.body.includes('src="/shim.js"'));
     assert.equal(Number(res.headers['content-length']), Buffer.byteLength(res.body));
     assert.equal(res.headers['set-cookie'], undefined);

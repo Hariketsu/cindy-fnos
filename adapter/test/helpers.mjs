@@ -16,6 +16,23 @@ export function tempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'cfa-'));
 }
 
+export const HOST_WEB_APP_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'",
+  "script-src-attr 'none'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "img-src 'self' data: blob: https: http:",
+  "media-src 'self' data: blob: https: http:",
+  "font-src 'self' data: https:",
+  "connect-src 'self' blob: https: wss:",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "frame-src 'none'",
+  "frame-ancestors 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
 /** Mimics the Cindy Host rules the adapter depends on. */
 export async function startFakeHost({ token, sseIntervalMs = 200, sseEvents = 5, account }) {
   // `account` (e.g. { authenticated: false }) is reported by /health when set.
@@ -35,14 +52,38 @@ export async function startFakeHost({ token, sseIntervalMs = 200, sseEvents = 5,
     if (url.pathname === '/health') { json(res, 200, { status: 'ok', ...(fake.account ? { account: fake.account } : {}) }); return; }
     if (req.headers.authorization !== `Bearer ${fake.token}`) { json(res, 401, { error: 'unauthorized' }); return; }
 
-    if (req.method === 'GET' && url.pathname === '/') {
-      const html = '<!doctype html><html><head><script>window.__cindyBoot={};</script><script src="/shim.js"></script><title>Cindy</title></head><body></body></html>';
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-length': Buffer.byteLength(html), 'set-cookie': 'cindy_host_web=x; Path=/' });
-      res.end(html);
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/boot.js') {
+      const fetchSite = req.headers['sec-fetch-site'];
+      if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+        json(res, 403, { error: 'origin_not_allowed' });
+        return;
+      }
+      const script = 'window.__cindyBoot={"ownerGeneration":1};\n';
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'content-length': Buffer.byteLength(script),
+        'cache-control': 'no-store',
+        'cross-origin-resource-policy': 'same-origin',
+        vary: 'Sec-Fetch-Site, Origin, Cookie',
+      });
+      res.end(req.method === 'HEAD' ? undefined : script);
+      return;
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/') {
+      const html = '<!doctype html><html><head><script src="/boot.js"></script><script src="/shim.js"></script><title>Cindy</title></head><body></body></html>';
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-length': Buffer.byteLength(html),
+        'content-security-policy': HOST_WEB_APP_CSP,
+        'set-cookie': 'cindy_host_web=x; Path=/',
+      });
+      res.end(req.method === 'HEAD' ? undefined : html);
       return;
     }
     if (url.pathname === '/assets/app.js') {
-      res.writeHead(200, { 'content-type': 'text/javascript', 'set-cookie': 'a=b; Path=/' });
+      const headers = { 'content-type': 'text/javascript', 'set-cookie': 'a=b; Path=/' };
+      if (!res.getHeader('content-security-policy')) headers['content-security-policy'] = HOST_WEB_APP_CSP;
+      res.writeHead(200, headers);
       res.end('console.log(1)');
       return;
     }

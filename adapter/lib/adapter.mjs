@@ -23,12 +23,12 @@ const CLIENT_DROP = new Set([...HOP_BY_HOP, 'host', 'origin', 'cookie', 'authori
   'x-cindy-host-instance', 'forwarded', 'x-forwarded-for', 'x-forwarded-proto', 'x-forwarded-host', 'x-real-ip']);
 const FRAME_HEADERS = { 'x-frame-options': 'SAMEORIGIN' };
 const BASE_CSP = "default-src 'none'; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
-// The Host boot script and injected base run inline without a nonce. Only the
-// Renderer needs this exception. Vite modules and the bridge load from self.
+// Upstream serves __cindyBoot from /boot.js and the adapter serves __CINDY_BASE__
+// from /_fnos/base.js, so the Renderer needs no inline scripts.
 const RENDERER_CSP = [
-  BASE_CSP, "script-src 'self' 'unsafe-inline'", "script-src-attr 'none'", "style-src 'self' 'unsafe-inline'",
+  BASE_CSP, "script-src 'self' 'wasm-unsafe-eval'", "script-src-attr 'none'", "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https:", "font-src 'self' data:", "media-src 'self' data: blob:",
-  "worker-src 'self' blob:", "frame-src 'self' blob:", "connect-src 'self'",
+  "worker-src 'self' blob:", "frame-src 'self' blob:", "connect-src 'self' blob:",
 ].join('; ');
 // Worker scripts use their own response policy for imports and fetches.
 const RESOURCE_CSP = `${BASE_CSP}; script-src 'self'; connect-src 'self'; worker-src 'self' blob:`;
@@ -146,11 +146,17 @@ function readAll(stream, limit) {
 }
 
 export function injectIndex(html, prefix, extraScripts = EXTRA_SCRIPTS) {
-  // Match whole scripts so examples in comments or inline boot data cannot consume
-  // the injection. The Host may already have prefixed the shim and set the base.
+  // Match whole scripts so examples in comments or inline data cannot consume
+  // the injection. Upstream v0.1.214+ serves /boot.js and /shim.js externally
+  // under a CSP that forbids inline scripts, so __CINDY_BASE__ is injected as
+  // an external script (/_fnos/base.js) before both.
   const scripts = /<!--[\s\S]*?-->|<script\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/script\s*>/gi;
   const attributes = /\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
-  let hasBase = false;
+  const basePath = `${prefix}/_fnos/base.js`;
+  let baseIndex = Infinity;
+  let bootMatch = null;
+  let shimMatch = null;
+
   for (const match of html.matchAll(scripts)) {
     const [tag, attrs, body] = match;
     if (attrs === undefined) continue; // comment
@@ -162,24 +168,47 @@ export function injectIndex(html, prefix, extraScripts = EXTRA_SCRIPTS) {
     const src = props.get('src');
     if (!src?.value) {
       const assignment = /^\s*window\.__CINDY_BASE__\s*=\s*(['"])(.*?)\1\s*;?\s*$/.exec(body);
-      if (assignment) hasBase = assignment[2] === prefix;
+      if (assignment && assignment[2] === prefix && match.index < baseIndex) baseIndex = match.index;
       continue;
     }
     const pathname = src.value.split(/[?#]/, 1)[0];
-    if (pathname !== '/shim.js' && pathname !== `${prefix}/shim.js`) continue;
-
+    if (pathname === basePath && match.index < baseIndex) {
+      baseIndex = match.index;
+      continue;
+    }
     const nonce = props.get('nonce')?.raw ?? '';
     const defer = props.has('defer') || props.get('type')?.value === 'module' ? ' defer' : '';
-    const base = hasBase ? '' : `<script${nonce}>window.__CINDY_BASE__=${JSON.stringify(prefix).replace(/</g, '\\u003c')};</script>`;
-    const extra = extraScripts.map(url => `<script${nonce}${defer} src="${prefix}${url}"></script>`).join('');
-    const offset = '<script'.length + src.index;
-    const shim = pathname === '/shim.js'
-      ? tag.slice(0, offset) + src.raw.replace('/shim.js', () => `${prefix}/shim.js`) + tag.slice(offset + src.raw.length)
-      : tag;
-    const tail = html.slice(match.index + tag.length);
-    return html.slice(0, match.index) + base + shim + (tail.startsWith(extra) ? '' : extra) + tail;
+    const entry = { tag, index: match.index, end: match.index + tag.length, src, pathname, nonce, defer };
+    if (!bootMatch && (pathname === '/boot.js' || pathname === `${prefix}/boot.js`)) bootMatch = entry;
+    else if (!shimMatch && (pathname === '/shim.js' || pathname === `${prefix}/shim.js`)) shimMatch = entry;
   }
-  return html;
+
+  const anchors = [bootMatch, shimMatch].filter(Boolean).sort((a, b) => a.index - b.index);
+  if (!anchors.length) return html;
+  const first = anchors[0];
+  const rewriteSrc = (entry, targetPath) => {
+    if (entry.pathname !== targetPath) return entry.tag;
+    const offset = '<script'.length + entry.src.index;
+    return entry.tag.slice(0, offset)
+      + entry.src.raw.replace(targetPath, () => `${prefix}${targetPath}`)
+      + entry.tag.slice(offset + entry.src.raw.length);
+  };
+
+  let out = '';
+  let cursor = 0;
+  for (const entry of anchors) {
+    out += html.slice(cursor, entry.index);
+    if (entry === first && baseIndex > first.index) {
+      out += `<script${first.nonce}${first.defer} src="${basePath}"></script>`;
+    }
+    out += rewriteSrc(entry, entry === bootMatch ? '/boot.js' : '/shim.js');
+    if (entry === shimMatch) {
+      const extra = extraScripts.map(url => `<script${entry.nonce}${entry.defer} src="${prefix}${url}"></script>`).join('');
+      if (extra && !html.slice(entry.end).startsWith(extra)) out += extra;
+    }
+    cursor = entry.end;
+  }
+  return out + html.slice(cursor);
 }
 
 export function createAdapter(config) {
@@ -196,6 +225,7 @@ export function createAdapter(config) {
   const extraScripts = bridgeDir && fs.existsSync(path.join(bridgeDir, 'fnos-bridge.js'))
     ? [...EXTRA_SCRIPTS, '/_fnos/fnos-bridge.js']
     : EXTRA_SCRIPTS;
+  const baseScript = `window.__CINDY_BASE__=${JSON.stringify(prefix).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029')};\n`;
 
   /** The Host's /health, or null when it cannot be read right now. */
   async function hostHealth() {
@@ -398,6 +428,12 @@ export function createAdapter(config) {
       const image = await readBrandImage(config.brandDir, pathname.slice('/_fnos/brand/'.length).replace(/\.(png|webp)$/, ''));
       if (image) sendBody(res, 200, image.contentType, image.body, { 'cache-control': 'public, max-age=86400' });
       else sendJson(res, 404, { error: 'not_found' });
+      return;
+    }
+    if (pathname === '/_fnos/base.js' && (req.method === 'GET' || req.method === 'HEAD')) {
+      sendBody(res, 200, 'application/javascript; charset=utf-8', baseScript, {
+        'cross-origin-resource-policy': 'same-origin',
+      });
       return;
     }
     if ((pathname === '/_fnos/fnos-bridge.js' || pathname === '/_fnos/sdk.js') && (req.method === 'GET' || req.method === 'HEAD')) {

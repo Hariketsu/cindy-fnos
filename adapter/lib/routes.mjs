@@ -11,6 +11,7 @@ const STATIC_FILE = /^(?:\/[\w-][\w.-]*)*\/[\w-][\w.-]*\.[A-Za-z0-9]+$/;
 export const ROUTES = [
   // methods        match                        kind      what it is
   { methods: GET_HEAD, exact: '/',              kind: 'index' },  // renderer index.html (Host injects boot + shim)
+  { methods: GET_HEAD, exact: '/boot.js' },                       // Host boot payload (window.__cindyBoot)
   { methods: GET_HEAD, exact: '/shim.js' },                       // web shim (window.electronAPI)
   { methods: GET_HEAD, prefix: '/assets/' },                      // renderer bundle
   { methods: ['GET'],  exact: '/events',        kind: 'stream' }, // SSE event stream
