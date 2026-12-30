@@ -5,6 +5,22 @@ import { describe, test } from 'node:test';
 const require = createRequire(import.meta.url);
 const { installFnosBridge, extractPickedPath, normalizePrefix } = require('../fnos-bridge.js');
 
+function makeCatchAllProxy(onCall = path => Promise.reject(new Error(`Unsupported host channel: ${path}`))) {
+  function makeNode(path) {
+    const fn = function shimCall(...args) { return onCall(path, args); };
+    return new Proxy(fn, {
+      get(target, prop) {
+        if (prop === 'then' || typeof prop === 'symbol') return undefined;
+        if (prop === 'call' || prop === 'apply' || prop === 'bind' || prop === 'name' || prop === 'length') {
+          return Reflect.get(target, prop, target);
+        }
+        return makeNode(path ? `${path}.${String(prop)}` : String(prop));
+      },
+    });
+  }
+  return makeNode('');
+}
+
 function makeWindow(overrides = {}) {
   const opened = [];
   const fallback = [];
@@ -14,7 +30,7 @@ function makeWindow(overrides = {}) {
       showOpenFile: async () => { fallback.push('showOpenFile'); return { success: false, path: null }; },
       showOpenResource: async () => { fallback.push('showOpenResource'); return { success: false, path: null, kind: null }; },
     },
-    openPath: async p => { fallback.push(['openPath', p]); return { fallback: true }; },
+    openPath: async (...args) => { fallback.push(['openPath', ...args]); return { fallback: true }; },
     showItemInFolder: async p => { fallback.push(['showItemInFolder', p]); return { fallback: true }; },
     ping: () => 'pong',
   };
@@ -353,5 +369,193 @@ describe('fnos-bridge', () => {
     assert.equal(state.active, false);
     assert.deepEqual(await win.electronAPI.dialog.showOpenDirectory(), { success: false, path: null });
     assert.deepEqual(fallback, ['showOpenDirectory']);
+  });
+
+  test('canRevealChatFile returns true for absolute POSIX paths when SDK openFileManager is active and false for invalid paths', async () => {
+    class FakeTrimApp {
+      async getPlatformConfig() { return { theme: 'dark' }; }
+      async openFileManager() {}
+    }
+    let delegated = 0;
+    const { win } = makeWindow();
+    win.electronAPI.canRevealChatFile = async () => { delegated++; return true; };
+    const { ready } = installFnosBridge(win, { inIframe: true, loadSdk: async () => ({ TrimApp: FakeTrimApp }) });
+    await ready;
+
+    assert.equal(await win.electronAPI.canRevealChatFile('/vol1/1000/chat/report.pdf'), true);
+    for (const invalid of ['relative/report.pdf', '//server/share', '/vol1/a\nb', '', null, undefined]) {
+      assert.equal(await win.electronAPI.canRevealChatFile(invalid), false);
+    }
+    assert.equal(delegated, 0);
+  });
+
+  test('canRevealChatFile returns false or delegates cleanly when SDK is inactive or lacks openFileManager', async () => {
+    // Outside iframe with plain baseApi lacking canRevealChatFile
+    {
+      const { win } = makeWindow({ inIframe: false });
+      await installFnosBridge(win, { inIframe: false }).ready;
+      assert.equal(await win.electronAPI.canRevealChatFile('/vol1/1000/chat/a.txt'), false);
+    }
+
+    // Outside iframe with catch-all Proxy baseApi (models apps/web/shim.js rejecting unknown channels)
+    {
+      const { win } = makeWindow({ inIframe: false, electronAPI: makeCatchAllProxy() });
+      await installFnosBridge(win, { inIframe: false }).ready;
+      assert.equal(await win.electronAPI.canRevealChatFile('/vol1/1000/chat/a.txt'), false);
+    }
+
+    // Outside iframe with catch-all Proxy returning non-boolean object ({ ok: false })
+    {
+      const { win } = makeWindow({ inIframe: false, electronAPI: makeCatchAllProxy(() => Promise.resolve({ ok: false })) });
+      await installFnosBridge(win, { inIframe: false }).ready;
+      assert.equal(await win.electronAPI.canRevealChatFile('/vol1/1000/chat/a.txt'), false);
+    }
+
+    // Inside iframe when SDK lacks openFileManager: delegates cleanly to baseApi.canRevealChatFile
+    {
+      class NoFileManagerTrimApp {
+        async getPlatformConfig() { return { theme: 'light' }; }
+      }
+      const seen = [];
+      const { win } = makeWindow();
+      win.electronAPI.canRevealChatFile = async p => { seen.push(p); return p === '/vol1/allowed.txt'; };
+      await installFnosBridge(win, { inIframe: true, loadSdk: async () => ({ TrimApp: NoFileManagerTrimApp }) }).ready;
+      assert.equal(await win.electronAPI.canRevealChatFile('/vol1/allowed.txt'), true);
+      assert.equal(await win.electronAPI.canRevealChatFile('/vol1/denied.txt'), false);
+      assert.deepEqual(seen, ['/vol1/allowed.txt', '/vol1/denied.txt']);
+    }
+  });
+
+  test('unattendedService is undefined and firstServiceConnection is false even over a catch-all Proxy baseApi', async () => {
+    for (const inIframe of [true, false]) {
+      class FakeTrimApp {
+        async getPlatformConfig() { return { theme: 'dark' }; }
+      }
+      const { win } = makeWindow({ inIframe, electronAPI: makeCatchAllProxy(() => Promise.resolve({ ok: false })) });
+      await installFnosBridge(win, { inIframe, loadSdk: async () => ({ TrimApp: FakeTrimApp }) }).ready;
+
+      assert.equal(win.electronAPI.unattendedService, undefined);
+      assert.equal(win.electronAPI.unattendedService?.active, undefined);
+      assert.equal(win.electronAPI.firstServiceConnection, false);
+      // Unrelated catch-all Proxy properties still pass through
+      assert.equal(typeof win.electronAPI.someOtherChannel, 'function');
+    }
+  });
+
+  test('openPath forwards extra arguments such as editor to baseApi.openPath on fallback', async () => {
+    // Standalone tab fallback
+    {
+      const { win, fallback } = makeWindow({ inIframe: false });
+      await installFnosBridge(win, { inIframe: false }).ready;
+      assert.deepEqual(await win.electronAPI.openPath('/vol1/1000/work', 'vscode'), { fallback: true });
+      assert.deepEqual(await win.electronAPI.openPath('/vol1/1000/single'), { fallback: true });
+      assert.deepEqual(fallback, [
+        ['openPath', '/vol1/1000/work', 'vscode'],
+        ['openPath', '/vol1/1000/single'],
+      ]);
+    }
+
+    // Active iframe fallback when SDK openFile and openFileManager fail
+    {
+      class FailingOpenTrimApp {
+        async getPlatformConfig() { return { theme: 'dark' }; }
+        async openFile() { throw new Error('openFile failed'); }
+        async openFileManager() { throw new Error('openFileManager failed'); }
+      }
+      const { win, fallback } = makeWindow();
+      await installFnosBridge(win, { inIframe: true, loadSdk: async () => ({ TrimApp: FailingOpenTrimApp }) }).ready;
+      assert.deepEqual(await win.electronAPI.openPath('/vol1/1000/work', 'cursor'), { fallback: true });
+      assert.deepEqual(fallback, [['openPath', '/vol1/1000/work', 'cursor']]);
+    }
+  });
+
+  test('showItemInFolder handles chatFile params via SDK and preserves chatFile option on fallback', async () => {
+    const sdkCalls = [];
+    class FakeTrimApp {
+      async getPlatformConfig() { return { theme: 'dark' }; }
+      async openFileManager(p) { sdkCalls.push(p); }
+    }
+    const { win, fallback } = makeWindow();
+    await installFnosBridge(win, { inIframe: true, loadSdk: async () => ({ TrimApp: FakeTrimApp }) }).ready;
+
+    assert.deepEqual(
+      await win.electronAPI.showItemInFolder({ filePath: '/vol1/1000/chat/report.pdf', chatFile: true }),
+      { success: true },
+    );
+    assert.deepEqual(sdkCalls, ['/vol1/1000/chat/report.pdf']);
+
+    // Non-POSIX URL with chatFile falls back with full params preserved
+    assert.deepEqual(
+      await win.electronAPI.showItemInFolder({ url: 'xdt-image://cached/1', chatFile: true }),
+      { fallback: true },
+    );
+    assert.deepEqual(fallback, [['showItemInFolder', { url: 'xdt-image://cached/1', chatFile: true }]]);
+
+    // Standalone tab fallback preserves chatFile
+    const standalone = makeWindow({ inIframe: false });
+    await installFnosBridge(standalone.win, { inIframe: false }).ready;
+    assert.deepEqual(
+      await standalone.win.electronAPI.showItemInFolder({ filePath: '/vol1/1000/chat/report.pdf', chatFile: true }),
+      { fallback: true },
+    );
+    assert.deepEqual(standalone.fallback, [['showItemInFolder', { filePath: '/vol1/1000/chat/report.pdf', chatFile: true }]]);
+  });
+
+  test('theme.attachedMode is undefined over a catch-all Proxy while other theme methods pass through', async () => {
+    const called = [];
+    const proxy = makeCatchAllProxy((channel, args) => {
+      called.push([channel, args]);
+      return Promise.resolve(undefined);
+    });
+    for (const inIframe of [true, false]) {
+      class FakeTrimApp {
+        async getPlatformConfig() { return { theme: 'light' }; }
+      }
+      const { win } = makeWindow({ inIframe, electronAPI: proxy });
+      await installFnosBridge(win, { inIframe, loadSdk: async () => ({ TrimApp: FakeTrimApp }) }).ready;
+
+      assert.equal(win.electronAPI.theme.attachedMode, undefined);
+      await win.electronAPI.theme.applyVibrancy('default', false, 'light');
+    }
+    assert.deepEqual(called, [
+      ['theme.applyVibrancy', ['default', false, 'light']],
+      ['theme.applyVibrancy', ['default', false, 'light']],
+    ]);
+  });
+
+  test('localAgent.notifyConfirmationReady is a sync no-op while other localAgent methods pass through', async () => {
+    const called = [];
+    const proxy = makeCatchAllProxy((channel, args) => {
+      called.push([channel, args]);
+      if (channel === 'localAgent.connections') return Promise.resolve([]);
+      return Promise.reject(new Error(`Unsupported host channel: ${channel}`));
+    });
+    const { win } = makeWindow({ inIframe: false, electronAPI: proxy });
+    await installFnosBridge(win, { inIframe: false }).ready;
+
+    assert.equal(win.electronAPI.localAgent.notifyConfirmationReady(true), undefined);
+    assert.equal(win.electronAPI.localAgent.notifyConfirmationReady(false), undefined);
+    assert.deepEqual(await win.electronAPI.localAgent.connections(), []);
+    assert.deepEqual(called, [['localAgent.connections', []]]);
+  });
+
+  test('composerClipboard prepare, register and resolve are sync no-ops/nulls over a catch-all Proxy', async () => {
+    const called = [];
+    const proxy = makeCatchAllProxy((channel, args) => {
+      called.push([channel, args]);
+      return Promise.reject(new Error(`Unsupported host channel: ${channel}`));
+    });
+    for (const inIframe of [true, false]) {
+      class FakeTrimApp {
+        async getPlatformConfig() { return { theme: 'dark' }; }
+      }
+      const { win } = makeWindow({ inIframe, electronAPI: proxy });
+      await installFnosBridge(win, { inIframe, loadSdk: async () => ({ TrimApp: FakeTrimApp }) }).ready;
+
+      assert.equal(win.electronAPI.composerClipboard.prepare(), undefined);
+      assert.equal(win.electronAPI.composerClipboard.register('chips', '<span>chip</span>'), null);
+      assert.equal(win.electronAPI.composerClipboard.resolve('chips', '0'.repeat(32)), null);
+    }
+    assert.deepEqual(called, []);
   });
 });

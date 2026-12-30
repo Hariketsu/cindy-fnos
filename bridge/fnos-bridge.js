@@ -103,16 +103,38 @@
       },
     };
 
-    const wrappedDialog = new Proxy(baseApi.dialog ?? {}, {
-      get(target, prop, receiver) {
-        if (Object.prototype.hasOwnProperty.call(dialogOverrides, prop)) return dialogOverrides[prop];
-        return Reflect.get(target, prop, receiver);
-      },
+    function wrapNamespace(target, overrides) {
+      return new Proxy(target ?? {}, {
+        get(t, prop, receiver) {
+          if (Object.prototype.hasOwnProperty.call(overrides, prop)) return overrides[prop];
+          return Reflect.get(t, prop, receiver);
+        },
+      });
+    }
+
+    const wrappedDialog = wrapNamespace(baseApi.dialog, dialogOverrides);
+    // Avoid catch-all Proxy coercion or unhandled rejections on desktop-only
+    // sync preload APIs absent from upstream apps/web/shim.js.
+    const wrappedTheme = wrapNamespace(baseApi.theme, { attachedMode: undefined });
+    const wrappedLocalAgent = wrapNamespace(baseApi.localAgent, {
+      notifyConfirmationReady() {},
+    });
+    const wrappedComposerClipboard = wrapNamespace(baseApi.composerClipboard, {
+      prepare() {},
+      register() { return null; },
+      resolve() { return null; },
     });
 
     const topOverrides = {
       dialog: wrappedDialog,
-      async openPath(filePathOrUrl) {
+      theme: wrappedTheme,
+      localAgent: wrappedLocalAgent,
+      composerClipboard: wrappedComposerClipboard,
+      // Suppress desktop-only unattended service flags that would otherwise be
+      // truthy functions through upstream apps/web/shim.js's catch-all Proxy.
+      unattendedService: undefined,
+      firstServiceConnection: false,
+      async openPath(filePathOrUrl, ...rest) {
         const sdk = await getSdk();
         if (sdk && isHttpUrl(filePathOrUrl)) {
           openUrl?.(filePathOrUrl);
@@ -126,7 +148,18 @@
             try { await sdk.openFileManager(filePathOrUrl); return { success: true }; } catch {}
           }
         }
-        return baseApi.openPath?.(filePathOrUrl);
+        return baseApi.openPath?.(filePathOrUrl, ...rest);
+      },
+      async canRevealChatFile(filePath) {
+        const sdk = await getSdk();
+        if (sdk && typeof sdk.openFileManager === 'function') {
+          return isAbsPosixPath(filePath);
+        }
+        try {
+          return (await baseApi.canRevealChatFile?.(filePath)) === true;
+        } catch {
+          return false;
+        }
       },
       async showItemInFolder(params) {
         const target = typeof params === 'string' ? params : (params?.filePath ?? params?.url ?? '');
