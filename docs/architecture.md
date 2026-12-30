@@ -58,12 +58,12 @@ flowchart TB
 | 组件 | 来源 | 职责 | 状态 |
 |---|---|---|---|
 | Renderer | 上游 `apps/desktop/src/renderer`，界面代码不改 | 全部界面与交互；构建时 `vite build --base /app/cindy/` | 已实现 |
-| Web shim | 上游 `apps/web/shim.js` + `patches/0004,0008,0011` | 在浏览器中提供 `window.electronAPI`，转发到 Host；`0004` 适配子路径前缀，`0008` 修复启动遮罩与设备快照，`0011` 接入 Web IPC 并对齐全部设置页与桌面降级契约 | 已实现 |
-| Cindy Host | 上游 `apps/host` + `patches/0003,0005,0007,0009,0010` | Agent Runtime（只打包 Pi）、任务与消息、凭据密钥文件、原版网页登录、自定义供应商、Linux `O_PATH` 目录遍历与安全 Web IPC 桥接（`POST /api/web-ipc`） | 已实现 |
-| fnOS Adapter | 本项目 `adapter/` | 飞牛网关与 Host 之间的身份、完整 Origin、严格 CSP、白名单路由边界；右键交接页（`/_fnos/handoff`）、路径语义化接口（`/_fnos/path-label`）、未就绪/错误页与可选 CLI 登录页 | 已实现 |
+| Web shim | 上游 `apps/web/shim.js` + `patches/0004,0008,0011` | 在浏览器中提供 `window.electronAPI`，转发到 Host；`0004` 适配子路径前缀，`0008` 补齐设备状态与启动通知兜底，`0011` 接入 Web IPC 并对齐全部设置页与桌面降级契约 | 已实现 |
+| Cindy Host | 上游 `apps/host` + `patches/0003,0005,0007,0009,0010,0012` | Agent Runtime（只打包 Pi）、任务与消息、凭据密钥文件、原版网页登录（含托管回调轮询）、自定义供应商、Linux `O_PATH` 目录遍历、安全 Web IPC 桥接（`POST /api/web-ipc`）与随包无头 Chromium 启动 | 已实现 |
+| fnOS Adapter | 本项目 `adapter/` | 飞牛网关与 Host 之间的身份、完整 Origin、无内联脚本严格 CSP、白名单路由边界；提供 `/_fnos/base.js`、右键交接页（`/_fnos/handoff`）、路径语义化接口（`/_fnos/path-label`）、未就绪/错误页与可选 CLI 登录页 | 已实现 |
 | `cmd/main` | 本项目 `fpk/cmd/main` | 启停 Host 与 Adapter、设置 `PATH`、生成凭据密钥、20 秒启动探针与 `TRIM_TEMP_LOGFILE` 可读报错、优先读取 `release.json` 确定构建区域、提供可选 CLI 登录回退 | 已实现 |
 | 安装与卸载向导 | 本项目 `fpk/wizard/{install,uninstall}`、`fpk/cmd/{install_callback,uninstall_init}` | 安装向导锁定 `release.json` 对应版本；卸载向导默认保留数据与凭据，仅明确选择删除时安全清空同卷私有目录 | 已实现 |
-| fnos-bridge | 本项目 `bridge/fnos-bridge.js` | 在飞牛 iframe 中用 `@trimjs/web-app` 覆盖目录/文件选择器、打开产物、窗口标题与主题/语言联动；提供展示路径解析与交接路径读取；独立浏览器静默降级（见第 5 节） | 已实现 |
+| fnos-bridge | 本项目 `bridge/fnos-bridge.js` | 在飞牛 iframe 中用 `@trimjs/web-app` 覆盖目录/文件选择器、打开产物与 `canRevealChatFile`、窗口标题与主题/语言联动；兜底桌面专属 Proxy 属性（`unattendedService`、`firstServiceConnection`、`theme.attachedMode`、`localAgent.notifyConfirmationReady`、`composerClipboard`）；提供展示路径解析与交接路径读取；独立浏览器静默降级（见第 5 节） | 已实现 |
 
 ## 3. 一次请求经过什么
 
@@ -89,16 +89,16 @@ sequenceDiagram
   A-->>B: 响应
 ```
 
-- **白名单**（`adapter/lib/routes.mjs`）：只转发首页、`/shim.js`、`/assets/`、`/events`、`/chat`、`/api/`、`/health` 和 Renderer 的静态文件。`/control`、`/connect`、`/web` 等配对与控制接口一律不转发。
+- **白名单**（`adapter/lib/routes.mjs`）：只转发首页、`/boot.js`、`/shim.js`、`/assets/`、`/events`、`/chat`、`/api/`、`/health` 和 Renderer 的静态文件。`/control`、`/connect`、`/web` 等配对与控制接口一律不转发。
 - **端口发现**：Host 每次启动的端口可能不同，Adapter 从 Host 写出的 `host-endpoint.json` 读取，Host 重启后重新读取。
 - **启动检查**：`cmd/main start` 预留 20 秒等待服务就绪。`adapter/check-startup.mjs` 验证 `app.sock` 可连接，并复用 Adapter 的端点校验，确认令牌可读、Host 回环端口可连接。探针不发送令牌。命令行登录暂停 Host 时只检查 Adapter。失败时仅停止此次启动的进程，将中文原因和处理建议写入 `TRIM_TEMP_LOGFILE`，返回 1。
-- **首页**：`/` 和 `/index.html` 都请求 Host 的 `/`，由 Host 添加启动数据和 shim。Adapter 请求未压缩的 HTML，在 shim 之前设置 `window.__CINDY_BASE__`，并在其后插入已打包的 `fnos-bridge.js`。
-- **Web IPC 桥接**（`patches/0010` + `patches/0011`）：上游 Host 已在 `HOST_IPC_ENTRIES` 中实现大量业务绑定（计费、用量历史、记忆/压缩设置、模型供应商排序、定时自动化、内置工具与自定义 MCP、存储目录与数据库统计、伙伴与 IM 默认设置等），但原生 `/api/ipc/<channel>` 仅限带实例固定头与窗口证明的 `local-api:` 桌面端调用。`0010` 新增独立的 `POST /api/web-ipc`，仅放行显式白名单内的 168 个非原生、无 `documentScope` 绑定，独立校验进程 `webIpcRuntime`、当前 `owner`、入参/出参 schema（fail-closed）与桌面占用/账号切换状态，并在 Web SSE 中对对应推送做严格 owner 归属过滤；原生 `/api/ipc/` 与 `0007` 的 `/api/providers/*` 保持隔离不变。
+- **首页与 CSP**：`/` 和 `/index.html` 都请求 Host 的 `/`，由 Host 注入外链 `<script src="/boot.js">` 与 `<script src="/shim.js">`（不内联脚本）并下发 `HOST_WEB_APP_CSP`（含 `frame-ancestors 'none'`，禁止内联脚本）。Adapter 请求未压缩的 HTML，将 `/boot.js` 与 `/shim.js` 改写为带前缀路径，在其前注入外链 `/_fnos/base.js`（设置 `window.__CINDY_BASE__`、`Cross-Origin-Resource-Policy: same-origin`），并在 `/shim.js` 后插入 `/_fnos/fnos-bridge.js`，全程无内联 `<script>`。响应头中，Adapter 剥离上游 `frame-ancestors` 后将自身的 `RENDERER_CSP`（`script-src 'self' 'wasm-unsafe-eval'` 无 `'unsafe-inline'`、`connect-src 'self' blob:`、`frame-ancestors 'self'`）与上游策略并列下发，确保既允许飞牛同源 iframe 嵌入，又保留上游其余限制；转发 `/boot.js` 时透传 `Sec-Fetch-Site` 供 Host 校验同源加载。
+- **Web IPC 桥接**（`patches/0010` + `patches/0011`）：上游 Host 已在 `HOST_IPC_ENTRIES` 中实现大量业务绑定（计费、用量历史、记忆/压缩设置、模型供应商排序、定时自动化、内置工具与自定义 MCP、存储目录与数据库统计、伙伴与 IM 默认设置等），但原生 `/api/ipc/<channel>` 仅限带实例固定头与窗口证明的 `local-api:` 桌面端调用。`0010` 新增独立的 `POST /api/web-ipc`，仅放行显式白名单内的 172 个非原生、无 `documentScope` 绑定，经 `runHostRequest` 封装执行并独立校验进程 `webIpcRuntime`、当前 `owner`、入参/出参 schema（fail-closed）与桌面占用/账号切换状态，同时在 Web SSE 中对对应推送做严格 owner 归属过滤；原生 `/api/ipc/` 与 `0007` 的 `/api/providers/*` 保持隔离不变。
 - **Host 未就绪或请求被拒**：Adapter 返回自己的 503 / 403 页面，而不是白屏。
 
 ## 4. 首次登录
 
-默认启用原版 Cindy 网页登录（`patches/0005` 复用 `v0.1.192` 主干 `createHostLoginFlow` 与 `adoptCompletedLogin`，在同一个 Host 进程内完成手机号/邮箱验证码、微信/Google/Apple 社交登录、企业 SSO、账号选择、绑定与退出后原页重登，无需重启 Host）。
+默认启用原版 Cindy 网页登录（`patches/0005` 复用 `v0.1.214` 主干 `createHostLoginFlow` 与 `adoptCompletedLogin`，在同一个 Host 进程内完成手机号/邮箱验证码、微信/Google/Apple 社交登录、企业 SSO、账号选择、绑定与退出后原页重登，无需重启 Host）。上游 `v0.1.214`（`#26957`）移除了托管回调轮询并将社交/SSO 登录改为仅 `127.0.0.1` 回环回调；由于 NAS 用户通过局域网浏览器访问无法回跳 NAS 本机回环端口，`patches/0005`（Plan B）在 Host 网页登录与 `cindy-host login --no-open` 中恢复了托管回调轮询（`authDesktopCallbackUrl` / `pollDesktopAuthorization`），保持远程 NAS 扫码/社交登录无缝完成。
 
 如需回退到旧的命令行登录包装页（`/_fnos/login`），构建 fpk 时设置 `CINDY_FNOS_ADAPTER_LOGIN=1`，Adapter 会调用 `cmd/main host-login` 停 Host → `cindy-host login --no-open` → 重启 Host。
 
@@ -141,11 +141,12 @@ Renderer 中有一部分功能依赖 Electron 的系统能力，在 Web 版里�
 | 能力 | 桌面版 | 飞牛版 | 状态 |
 |---|---|---|---|
 | 选择工作目录 / 文件 | Electron `dialog.showOpenDirectory/File/Resource` | `showOpenDirectory` 和 `showOpenResource` 用 `sdk.pickSharedFile` 授权目录，`showOpenFile` 用 `sdk.pickUserFile({ directory: false })` 仅授权选中的文件 | 已实现，文件授权待 VM 实测 |
-| 打开文件 / 在文件夹中显示 | `openPath` / `showItemInFolder` | `sdk.openFile`（降级 `sdk.openFileManager`）/ `sdk.openFileManager`；HTTP(S) 链接在飞牛窗口内用 `window.open` | 已实现 |
+| 打开文件 / 在文件夹中显示 | `openPath` / `showItemInFolder` / `canRevealChatFile` | `sdk.openFile`（降级 `sdk.openFileManager`，回退时透传附加参数）/ `sdk.openFileManager`；`canRevealChatFile` 在 SDK 就绪且为合法绝对路径时返回 `true`；HTTP(S) 链接在飞牛窗口内用 `window.open` | 已实现 |
 | 窗口标题 | `BrowserWindow.setTitle` | `MutationObserver` 同步 `document.title` 至 `sdk.setTitle` | 已实现 |
 | 主题、语言 | 跟随操作系统 | `sdk.getPlatformConfig()` + `sdk.$on('os/theme' \| 'os/language')` 实时更新 `data-fnos-theme`/`data-fnos-language` 与 `fnos:platform-change` 事件（不覆盖 Cindy 偏好） | 已实现 |
 | 路径展示 | 本地路径 | 后端 `adapter/lib/path-convert.mjs` 经 Unix Socket 调 `trim.file.convertPath`，由 `GET /_fnos/path-label` 与 `/_fnos/handoff` 复用 | 已实现 |
 | 右键文件「交给 Cindy」 | 系统打开方式 | `fpk/app/ui/config` 注册 `noDisplay` + `fileTypes` 入口，Adapter 提供 `/_fnos/handoff` 交接页与 `cindy_fnos_handoff_path` 交接键 | 已实现 |
+| 桌面专属 Proxy 兜底 | Electron 主进程同步通道/属性 | 在 iframe 与独立标签页均显式覆盖 `unattendedService: undefined`、`firstServiceConnection: false`、`theme.attachedMode: undefined`、`localAgent.notifyConfirmationReady` 与 `composerClipboard.{prepare,register,resolve}`，防止上游 `shim.js` 兜底 Proxy 触发误报 UI 或 `unhandledrejection` | 已实现 |
 
 如果当前环境不支持 JS SDK（系统版本低于 1.2.0401、在独立浏览器中打开、手机 App），则静默退回 shim 原本的行为。
 
@@ -196,6 +197,6 @@ flowchart LR
 另外两条实测结论约束了设计（见 [fnos-platform-notes.md](fnos-platform-notes.md)）：
 
 - **存储空间带 `trimacl` 挂载，飞牛管理员组可以读取应用目录中 600 权限的文件**（凭据密钥、Host API token）。这与「Cindy 只对管理员开放」的信任边界一致，但文件权限只能挡住非管理员。
-- **Cindy 页面与飞牛桌面同源，iframe 也没有 sandbox**。Cindy 页面中的脚本可以访问飞牛桌面，相当于拿到了当前用户的飞牛会话。因此 Agent 生成的 HTML 必须继续使用上游的沙箱渲染，不能放宽；Adapter 已按响应类型下发严格 CSP（Renderer 静态资源限制同源且禁外链脚本，登录/交接页使用按请求生成的随机 `nonce`，403/503 错误页 `script-src 'none'`），且 Host 的 `POST /api/web-ipc` 拒绝所有原生证明头与 `nativeOnly` / `documentScope` 通道，不向浏览器开放桌面窗口级权限。
+- **Cindy 页面与飞牛桌面同源，iframe 也没有 sandbox**。Cindy 页面中的脚本可以访问飞牛桌面，相当于拿到了当前用户的飞牛会话。因此 Agent 生成的 HTML 必须继续使用上游的沙箱渲染，不能放宽；Adapter 已按响应类型下发严格 CSP（Renderer 响应剥离上游 `frame-ancestors 'none'` 并强制 `frame-ancestors 'self'` 与无 `'unsafe-inline'` 的 `script-src 'self' 'wasm-unsafe-eval'`，通过外链 `/_fnos/base.js` 与 `/boot.js` 注入启动数据；登录/交接页使用按请求生成的随机 `nonce`，403/503 错误页 `script-src 'none'`），且 Host 的 `POST /api/web-ipc` 拒绝所有原生证明头与 `nativeOnly` / `documentScope` 通道，不向浏览器开放桌面窗口级权限。
 
 凭据与 API Key 只以加密形式保存在应用数据目录中，不进入日志、仓库或前端。

@@ -159,6 +159,14 @@ Socket 权限采用 POSIX ACL（2026-12-19 实测：`user::rwx`, `group:TrimApiU
   - 上游 `apps/host/src/main.ts` 原先只把 `chromiumExecutable` 传给了插件沙箱，未传给 `createHostPlatformTools`；且 `buildManagedConfig` 显式写入 `headless: false` 会覆盖 `linux-display-fallback`。本地补丁 `patches/0012-host-bundled-browser-launch.patch` 补齐 `resolveHostManagedBrowserLaunch` 后，Cindy 内置浏览器工具（`cindy_browser`）在 `fnOS-dev` 上可直接拉起随包 Chromium（`--headless=new`、`127.0.0.1:18800`）访问外网页面并读取 DOM。
   - `scripts/prune-host.mjs` 无损裁掉 `resources/chromium/WidevineCdm`（3 文件 / 21 MiB）与非 `en-US`/`zh-CN`/`zh-TW` 语言包（217 文件 / 47 MiB）后，`.fpk` 从 412 MiB 降至 **383 MiB**，不影响 Chromium 运行与 `SHA256SUMS.json` 校验。
 
+## 上游 `v0.1.214` 升级与 `0.5.0` 平台实测（2026-12-30）
+
+- **`cindy-tree-observer` 原生 ELF 辅助程序**：上游 `v0.1.214`（`#21964`）在 `@cindy/host` 构建期调用宿主机 `cc -O2 -Wall` 编译 `resources/native/cindy-tree-observer`（x86_64 实测 `16,680 B` PIE ELF），通过 `prctl(PR_SET_CHILD_SUBREAPER)` 追踪子进程树。Debian 12 构建容器（`build-essential`）可直接编译，在 fnOS 上以非特权包用户 `cindy` 正常运行。
+- **`node-pty@1.2.0-beta.15` 预编译二进制**：上游 `#24796`/`#24916` 将 Linux 打包改为直接使用 `node_modules/node-pty/prebuilds/linux-{x64,arm64}/pty.node`（x86_64 实测 `75,976 B` ELF），经 `pnpm install --os=linux --cpu=$NODE_ARCH` 与 `prepareLinuxNodePtyPrebuild` 验证完整保留并在 fnOS 上加载正常。
+- **`/boot.js` 与 `HOST_WEB_APP_CSP` 实测（`#24104`）**：上游 Host 从 `v0.1.214` 起将 `window.__cindyBoot` 移至外链 `/boot.js`（校验鉴权与 `Sec-Fetch-Site`），并对前端响应下发 `frame-ancestors 'none'` 且不含 `'unsafe-inline'` 的 `HOST_WEB_APP_CSP`。Adapter 剥离上游 `frame-ancestors` 后保留 `frame-ancestors 'self'` 与无 `'unsafe-inline'` 的 `script-src 'self' 'wasm-unsafe-eval'`，通过外链 `/_fnos/base.js` 注入前缀，实测飞牛同源 iframe 首屏零内联 `<script>`、`/boot.js` 在 `Sec-Fetch-Site: same-origin` 下返回 `200`、伪造 `cross-site` 返回 `403`。
+- **Plan B 托管回调轮询实测（`#26957` 适配）**：上游 `#26957` 删除了托管回调轮询改为仅 `127.0.0.1` 回环回调；`patches/0005` 恢复托管回调轮询后，在 `fnOS-dev` 实测点击微信登录时 `auth.cindy.com.cn` 服务端仍正常接受 `redirect_uri=https://auth.cindy.com.cn/api/auth/desktop/callback` 且连续 5 次 `/api/auth/web-login/state` 轮询均返回 `200`，远程浏览器无需回跳 NAS 回环端口。
+- **`0.5.0` 裁剪与体积**：`scripts/prune-host.mjs` 移除 `20,353` 个文件（`222 MiB`），保留 `19,837` 个文件并重建 `SHA256SUMS.json`；`cindy-0.5.0-cn-amd64.fpk` 为 **390 MiB**。
+
 ## 尚未验证
 
 - 真实浏览器经外层网关 HTTPS（5667）与自定义端口端到端访问（已验证 nginx 5667 监听与 Adapter Origin 规则）

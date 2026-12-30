@@ -13,7 +13,7 @@
   <a href="https://github.com/Hariketsu/cindy-fnos/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Hariketsu/cindy-fnos/ci.yml?branch=main&label=CI"></a>
   <img alt="fnOS" src="https://img.shields.io/badge/fnOS-1.2.0401%2B-2563eb">
   <img alt="Arch" src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-181717">
-  <a href="https://github.com/makecindy/cindy"><img alt="Upstream Cindy" src="https://img.shields.io/badge/Cindy-v0.1.192-0f766e"></a>
+  <a href="https://github.com/makecindy/cindy"><img alt="Upstream Cindy" src="https://img.shields.io/badge/Cindy-v0.1.214-0f766e"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
 </p>
 
@@ -32,7 +32,7 @@
 - **飞牛 fnOS**：`1.2.0401` 或更高版本
 - **CPU 架构**：`amd64`（x86_64）或 `arm64`（ARM）
 - **Cindy 账号**：中国版或国际版账号（按账号区域选择对应安装包）
-- **磁盘空间**：`.fpk` 安装包约 385 MB；安装后在 btrfs 上实占约 1.0 GB，在 64 KB 簇 ext4 上约占 2.3 GB
+- **磁盘空间**：`.fpk` 安装包约 390 MB；安装后在 btrfs 上实占约 1.0 GB，在 64 KB 簇 ext4 上约占 2.3 GB
 
 ## 下载与安装
 
