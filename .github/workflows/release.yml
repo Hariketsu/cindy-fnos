@@ -137,6 +137,8 @@ jobs:
           tar -xOzf "$RUNNER_TEMP/$archive" package/dist/index.js > "$sdk"
           echo "1892689bff4725cc7ad5b2cf2a6a06c408a37b40cd6d5e7ff9e696f74cc27514  $sdk" | sha256sum -c -
       - name: Build both requested Cindy editions
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           for region in $REGIONS; do
             CINDY_HOST_REGION="$region" ./scripts/build-host.sh "$ARCH"

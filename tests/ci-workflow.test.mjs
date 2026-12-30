@@ -166,11 +166,16 @@ test('native build matrix forwards the validated version, architecture and editi
   assert.equal(verify.outputs.region_mode, '${{ steps.metadata.outputs.region_mode }}');
   assert.ok(step(build, 'dpkg --print-architecture').run.includes('!= "$ARCH"'));
   assert.ok(step(build, 'npm pack').run.includes('@trimjs/web-app@0.6.0'));
-  const editions = build.steps.find(s => s.name === 'Build both requested Cindy editions').run;
+  const editionsStep = build.steps.find(s => s.name === 'Build both requested Cindy editions');
+  assert.equal(editionsStep.env.GITHUB_TOKEN, '${{ github.token }}');
+  const editions = editionsStep.run;
   assert.match(editions, /for region in \$REGIONS; do/);
   assert.match(editions, /CINDY_HOST_REGION="\$region" \.\/scripts\/build-host\.sh "\$ARCH"/);
   assert.match(editions, /\.\/scripts\/build-fpk\.sh "\$ARCH"/);
   assert.match(editions, /cindy-\$CINDY_FNOS_VERSION-\$region-\$ARCH\.fpk/);
+  assert.match(read('scripts/lib/build-machine.sh'), /-e GITHUB_TOKEN/);
+  assert.match(read('scripts/build-host.sh'), /XDT_SKIP_AGENT_BIN_INSTALL=1 pnpm install/);
+  assert.match(read('scripts/build-host.sh'), /node scripts\/ensure-agent-binaries\.mjs --kinds=pi,ripgrep/);
   const upload = action(build, 'upload-artifact');
   assert.equal(upload.uses, 'actions/upload-artifact@v4');
   assert.match(upload.with.path, /cindy-\$\{\{ env\.CINDY_FNOS_VERSION \}\}-\*-\$\{\{ matrix\.arch \}\}\.fpk/);

@@ -68,7 +68,11 @@ cindy_run_in_machine() {
       orb -m "$machine" bash -lc "$script"
       ;;
     docker)
-      docker exec -i "$machine" bash -lc "$script"
+      local docker_args=(-i)
+      if [[ -n ${GITHUB_TOKEN:-} ]]; then
+        docker_args+=(-e GITHUB_TOKEN)
+      fi
+      docker exec "${docker_args[@]}" "$machine" bash -lc "$script"
       ;;
     *)
       echo "Unsupported CINDY_BUILD_BACKEND: $backend" >&2

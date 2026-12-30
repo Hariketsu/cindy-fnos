@@ -99,7 +99,10 @@ git lfs pull --include='apps/desktop/native/sqlite-vec/linux-*'
 # Upstream installs the optional native packages of every desktop platform
 # (supportedArchitectures); this machine only needs its own (~2.3 GB by du it never uses).
 # The release copies none of them (node-pty's bundled prebuilds are unaffected).
-pnpm install --frozen-lockfile --config.confirmModulesPurge=false --os=linux --cpu=$NODE_ARCH    # also downloads the agent harness binaries; no TTY to confirm a modules purge
+# Skip best-effort agent binary download during pnpm install (avoids downloading unused
+# claude/codex harnesses), then fail-closed fetch only the bundled pi and ripgrep binaries.
+XDT_SKIP_AGENT_BIN_INSTALL=1 pnpm install --frozen-lockfile --config.confirmModulesPurge=false --os=linux --cpu=$NODE_ARCH
+node scripts/ensure-agent-binaries.mjs --kinds=pi,ripgrep
 CLI=\$(cd apps/host && node -p \"require('path').join(require('path').dirname(require.resolve('playwright-core/package.json')),'cli.js')\")
 node \"\$CLI\" install chromium   # Chromium bundled into the release
 VITE_CINDY_AUTH_REGION=$REGION pnpm --filter desktop exec vite build --config vite.renderer.config.ts ${WEB_BASE:+--base=$WEB_BASE}
