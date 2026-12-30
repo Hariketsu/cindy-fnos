@@ -12,8 +12,8 @@
 - [ ] `scripts/dev-vm/create-vm.sh` 从零建机尚未复验；VM 重启后 SSH 公钥登录失效（低优先级，日常用 `fnos-cli`）。
 
 ### 3. P3 · CI / Release 与真机发布（需维护者同意）
-- [x] **推送 `main` 并完成 CI / Release 首跑**：`v0.4.0` 与 `v0.4.1` 已公开发布，`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`（含 `ubuntu-24.04-arm` 原生 ARM64 构建与 `cn`/`global` × `amd64`/`arm64` 四包发布）已验证通过。
-- [ ] **发布 `v0.5.0`（上游 `v0.1.214`）与真机 NAS 验收**：经维护者同意后推送并打 `v0.5.0` tag；在真实 x86 NAS（及 ARM64 实机，如有条件）完成终验。
+- [x] **CI / Release 流水线与公开版本发布**：`v0.4.0`、`v0.4.1` 与 `v0.5.0`（上游 `v0.1.214`，Plan B）已公开发布，`.github/workflows/ci.yml` 与 `.github/workflows/release.yml`（含 `ubuntu-24.04-arm` 原生 ARM64 构建、`GITHUB_TOKEN` 透传防限流与 `cn`/`global` × `amd64`/`arm64` 四包发布）已验证通过。
+- [ ] **真机 NAS 终验**：经维护者同意后，在真实 x86 NAS（以及有条件时的 ARM64 实机）上完成 P1 + P2 终验。
 
 ## 上游事项（策略：与确认门解耦，被动等待）
 

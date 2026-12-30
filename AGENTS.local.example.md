@@ -13,13 +13,13 @@
 ## 本机
 
 - 系统、芯片、内存、可用磁盘：
-- 已安装的工具（UTM、OrbStack、浏览器自动化工具等）：
+- 已安装的工具（Docker / OrbStack、QEMU/KVM 或 UTM、浏览器自动化工具等）：
 
 ## 开发 VM 与构建机
 
 | 名称 | 说明 |
 |---|---|
-| 开发 VM | 飞牛版本、存储空间（建议 btrfs）、volume-id；连接信息写在 `.env.local` |
+| 开发 VM | 架构与运行方式（KVM / UTM）、飞牛版本、存储空间（建议 btrfs）、volume-id；连接信息（`FNOS_VM_HOST` / `FNOS_VM_PORT` 等）写在 `.env.local` |
 | 干净基线 | |
 | fnos-cli profile | |
 | 构建机 | 见 `scripts/build-host.sh` |

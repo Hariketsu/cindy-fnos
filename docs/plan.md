@@ -1,6 +1,6 @@
 # 适配计划
 
-> 最近更新：2026-12-19 · 上游基线：`makecindy/cindy@1387bd356f`（`v0.1.192`）
+> 最近更新：2026-12-30 · 上游基线：`makecindy/cindy@e02595f002`（`v0.1.214`）
 >
 > 本文记录**做什么、按什么顺序做、每一步怎样才算完成**。系统如何工作见 [architecture.md](architecture.md)，
 > 开发与验证环境见 [development.md](development.md)，当前进度见根目录 [TODO.md](../TODO.md)。
@@ -17,7 +17,7 @@
 | UI 路线 | 复用 Cindy 原版 Renderer + 无界面 Cindy Host | 界面像素级一致且由用户浏览器渲染；不选 Electron + 远程画面（输入法、清晰度、延迟都会打折扣） |
 | 上游关系 | 上游解耦，按发版节奏升级 `upstream.lock`；已提 PR 被动等待维护者确认，不阻塞本地产品迭代，缺失能力以聚焦的 `patches/` 过渡 | 避免被上游确认门长队拖停，同时保持不长期 fork |
 | 账号 | 贴合官方，使用 Cindy 账号登录（Host 的官方用法） | 账号承载远程访问、手机遥控、模型共享等核心价值 |
-| 开发期模型 | 支持 Cindy 账号提供的模型（GLM 5.3 Flash 已走通）以及自带 Key 自定义供应商（本地补丁 `0007` 已实现，待 VM 实测） | 兼顾官方体验与自带 API Key 场景 |
+| 开发期模型 | 支持 Cindy 账号提供的模型以及自带 Key 自定义供应商（本地补丁 `0007` 已实现并在开发 VM 实测通过） | 兼顾官方体验与自带 API Key 场景 |
 | 内置 Agent | **只内置 Pi**（另带 ripgrep 工具），不内置 Claude Code、Codex | 用户要求；也能减小包体积 |
 | Chromium | 内置 | 浏览器自动化与插件沙箱需要 |
 | 凭据密钥 | 应用自管：安装时生成，存于 `etc/`（0600，仅包用户可读） | 飞牛没有 Secret Service；NAS 重启后能自动恢复 |
@@ -25,7 +25,7 @@
 | 账号区域 | 默认中国大陆版（`CINDY_HOST_REGION=cn`） | 飞牛 OS 的用户主要在中国大陆 |
 | 应用图标 | 使用 Cindy 官方 Logo（64×64、256×256 PNG） | 维护者已授权，保持与 Cindy 桌面版一致的视觉辨识度 |
 | 飞牛整合（v1） | 目录/文件选择器、跟随主题/语言、打开产物、新标签页入口、窗口标题、路径语义化、安装/卸载向导、可读启动报错、右键文件「交给 Cindy」 | 用飞牛原生能力替代 Electron 原生能力，这是「飞牛原生应用」感觉的来源 |
-| 目标架构 | 发布 x86（用户的 NAS）与 ARM（开发用的 VM，同时覆盖 ARM 用户） | 开发环境是 Apple Silicon 上的 ARM 飞牛 |
+| 目标架构 | 发布 `amd64`（x86_64）与 `arm64`（ARM），GitHub Actions 原生双架构构建 | 覆盖主流 x86 与 ARM 飞牛 NAS |
 | 开源 | 开源到 GitHub | — |
 
 ## 3. 需要上游配合的事项
@@ -34,18 +34,19 @@
 
 | 事项 | 现状 | 需要 |
 |---|---|---|
-| 子路径部署 | Shim 写死根路径（`/api`、`/events`、`/chat`、`/connect`） | 可配置 base path（Renderer 资源用 `vite build --base` 解决）；[#10614](https://github.com/makecindy/cindy/issues/10614)，PR [#11047](https://github.com/makecindy/cindy/pull/11047) |
-| 无 Secret Service 的凭据 | Linux 只能用 `secret-tool` | 从文件注入密钥；[#10429](https://github.com/makecindy/cindy/pull/10429) 等维护者确认 |
+| 子路径部署 | Shim 写死根路径（`/api`、`/events`、`/chat`、`/connect`）；确认门 [#21420](https://github.com/makecindy/cindy/issues/21420) 已自动关闭（`not_planned`） | 本地补丁 `0004` 持续跟进；PR [#11047](https://github.com/makecindy/cindy/pull/11047) 被动等待 |
+| 无 Secret Service 的凭据 | Linux 只能用 `secret-tool` 或 systemd `LoadCredential`（飞牛不可用）；确认门 [#15881](https://github.com/makecindy/cindy/issues/15881) 已自动关闭（`not_planned`） | 本地补丁 `0003` 从文件注入密钥；PR [#10429](https://github.com/makecindy/cindy/pull/10429) 被动等待 |
 | 可选 harness | 已合入（[#10418](https://github.com/makecindy/cindy/pull/10418)），连带的启动检查（[#10598](https://github.com/makecindy/cindy/pull/10598)）、模型目录（[#10642](https://github.com/makecindy/cindy/pull/10642)）也已合入 | — |
 | Host 发行包可启动 | 已合入（[#10589](https://github.com/makecindy/cindy/pull/10589)） | — |
-| Web 首次登录 | 只能用 `cindy-host login` CLI，且只支持社交登录 | 浏览器内登录（[#10600](https://github.com/makecindy/cindy/issues/10600)，第一阶段 PR [#11048](https://github.com/makecindy/cindy/pull/11048)）；在此之前由 Adapter 包装 CLI。中国大陆版微信登录另受 [#10599](https://github.com/makecindy/cindy/issues/10599) 影响 |
+| Web 首次登录 | 默认启用原版网页登录（本地补丁 `0005`）；上游 `#26957` 移除托管回调轮询后，本地按 Plan B 恢复托管回调以支持远程 NAS 社交/SSO 登录；确认门 [#21652](https://github.com/makecindy/cindy/issues/21652) 已自动关闭（`not_planned`） | PR [#11048](https://github.com/makecindy/cindy/pull/11048) 被动等待；保留 `CINDY_FNOS_ADAPTER_LOGIN=1` 作为可选 CLI 回退 |
 | 网页端模型选择器 | 已合入（[#10643](https://github.com/makecindy/cindy/pull/10643)） | — |
-| 自定义模型供应商 | 本地补丁 `0007` 已基于 `v0.1.192` 实现增删改、模型拉取与连接测试 | [#10644](https://github.com/makecindy/cindy/issues/10644)，PR [#11050](https://github.com/makecindy/cindy/pull/11050) 被动等待 |
-| Host 本地模式（无账号） | Host 拒绝在无账号时启动 Runtime | [#10601](https://github.com/makecindy/cindy/issues/10601)，作为后续可选能力；网页端死入口已由 [#11049](https://github.com/makecindy/cindy/pull/11049) 合入 |
-| `v0.1.192` Web shim 兼容 | 本地补丁 `0008` 修复启动黑幕死锁与「状态与设备」`deviceLink.getPeerLinks` / `getWolStatus` 崩溃 | 待提上游 issue |
-| Linux 仅穿越祖先目录 | 本地补丁 `0009` 为 `openMaintenanceDirectory` 在 Linux 祖先目录 `EACCES` 时回退 `O_PATH`（解决飞牛 `/vol1` `0000 root:root` 导致登录后 `HOST_DATABASE_UNAVAILABLE`） | 待提上游 issue |
-| Host Web IPC 桥接 | 本地补丁 `0010` 新增显式白名单 `POST /api/web-ipc`（暴露 168 个非原生 Host 绑定）、Web SSE 归属过滤及 `/api/sessions/update` `patch.deleteTarget` 拆包 | 待提上游 issue |
-| Web shim 全设置页对齐 | 本地补丁 `0011` 接入 168 个 Web IPC 操作，修复计费/语音/存储/Pi扩展/SSH密钥崩溃、旧插件恢复横幅、Pi-only `/api/capabilities` 404 及桌面专属降级形状 | 待提上游 issue |
+| 自定义模型供应商 | 本地补丁 `0007` 已适配 `v0.1.214`，并在 `providersPageSource.tsx` 放开 9 项已接通的自定义供应商操作；确认门 [#21653](https://github.com/makecindy/cindy/issues/21653) 已自动关闭（`not_planned`） | PR [#11050](https://github.com/makecindy/cindy/pull/11050) 被动等待 |
+| Host 本地模式（无账号） | Host 拒绝在无账号时启动独立 Web Runtime | [#10601](https://github.com/makecindy/cindy/issues/10601) 作为后续可选能力；网页端死入口已由 [#11049](https://github.com/makecindy/cindy/pull/11049) 合入 |
+| Web shim 设备状态与启动兼容 | 上游 `v0.1.214`（`#23227`/`#23873`）已修启动遮罩死锁，本地补丁 `0008` 精简为 4 项仍缺失的兼容兜底（`deviceLink.getPeerLinks`/`getWolStatus`、`cindyMediaStorage.reportDraftUrls`、`mainConfirmation.notifyReady`） | 待提上游 issue |
+| Linux 仅穿越祖先目录 | 本地补丁 `0009` 为 `openMaintenanceDirectory` 在 Linux 祖先目录 `EACCES` 时回退 `O_PATH`（已兼容 `#24325` 符号链接根校验，解决飞牛 `/vol1` `0000 root:root` 报 `HOST_DATABASE_UNAVAILABLE`） | 待提上游 issue |
+| Host Web IPC 桥接 | 本地补丁 `0010` 新增显式白名单 `POST /api/web-ipc`（暴露 172 个非原生 Host 绑定、经 `runHostRequest` 封装）、Web SSE 归属过滤及 `/api/sessions/update` `patch.deleteTarget` 拆包 | 待提上游 issue |
+| Web shim 全设置页对齐 | 本地补丁 `0011` 接入 172 个 Web IPC 操作，对齐上游 `applyAuthState`/`ownerGeneration`，修复计费/语音/存储/Pi扩展/SSH密钥崩溃、旧插件横幅、Pi-only 404 及 `unattendedService`/`firstServiceConnection` 兜底 | 待提上游 issue |
+| Host 内置浏览器随包 Chromium | 本地补丁 `0012` 将 `pluginChromium.executablePath` 传入 `createHostPlatformTools` `managedLaunch`，并在无头 Linux 下默认启用无头模式 | 待提上游 issue |
 
 `X-Frame-Options`、Host 头校验这类问题由 Adapter 的反向代理处理（这是反向代理的正常职责），不需要上游改动。
 
@@ -85,13 +86,12 @@
 - 右键文件「交给 Cindy」与 `/_fnos/handoff` 交接页。
 - 卸载向导（默认保留数据与凭据）、`TRIM_TEMP_LOGFILE` 可读启动报错、严格 CSP、Cindy 官方 Logo。
 
-**进展（2026-12-19）**：全部代码与 178 项主仓测试、165 项上游 Host 核心回归/契约测试已完成，`cindy 0.3.2` 已在 `fnOS-dev` 上完成官方 Logo、图形界面保留数据卸载重装、严格 CSP、全部 18 个设置页与主侧栏视图（0 崩溃 / 0 console error / 0 未捕获异常 / 真实写路径持久化）以及交接页的真浏览器验证（见 [P2 证据](evidence/2026-12-19-p2-native-integration-and-ci.md) 与 [全设置页证据](evidence/2026-12-19-web-ipc-and-settings-parity.md)）；剩余几项交互与 ext4 体积实测见 [TODO.md](../TODO.md)。
+**进展（2026-12-30）**：P2 全部能力已在 `fnOS-dev` 上随 `0.4.x` / `0.5.0` 完成真实浏览器验收，包括官方 Logo、图形界面保留数据卸载重装、无内联脚本严格 CSP、全部 18 个设置页与自定义供应商、内置无头 Chromium（`cindy_browser`）、Plan B 微信托管回调登录与 0 `unhandledrejection` 收敛（详见 [P2 证据](evidence/2026-12-19-p2-native-integration-and-ci.md)、[内置浏览器与瘦身证据](evidence/2026-12-20-builtin-browser-and-pruning.md) 与 [v0.1.214 / 0.5.0 证据](evidence/2026-12-30-v0.1.214-upgrade-and-v0.5.0.md)），ext4（64 KB 簇）逐文件核算为 `2.34 GiB`（见 [平台笔记](fnos-platform-notes.md)）。剩余交互项见 [TODO.md](../TODO.md)。
 
 ### P3 · 真机验收与发布
 
-- GitHub Actions：已实现 `.github/workflows/ci.yml`（全套单测 + 语法检查 + 浅拉 `upstream.lock` 校验补丁）与 `.github/workflows/release.yml`（`amd64` + `arm64` 双架构 Docker 构建 `.fpk` + `SHA256SUMS.txt` + Release），待推送后首跑验证。
-- 构建 x86 包，在用户的 x86 NAS 上做最终验收（放在最后，何时安装、怎样安装由用户决定）。
-- README 中的功能可用性清单按真机实测结果最终定稿。
+- **GitHub Actions CI 与 Release（已完成）**：`.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 已在 `v0.4.0`、`v0.4.1` 与 `v0.5.0` 正式发布中完整跑通，原生构建并发布 `cn` / `global` × `amd64` / `arm64` 全部 4 个 `.fpk` 安装包及 `SHA256SUMS.txt`。
+- **真机 NAS 验收（待执行）**：由维护者在真实 x86 NAS（以及有条件时的 ARM64 实机）上完成最终验收，并按实测结果修订 README 能力说明。
 
 **验收**：x86 真机通过 P1 和 P2 的全部验收项；从 Release 下载的安装包能直接安装。
 

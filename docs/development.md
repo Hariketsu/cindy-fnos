@@ -101,8 +101,8 @@ scripts/build-host.sh arm64     # Mac 开发 VM 用；x86 开发 VM / 真机用 
 
 - 升级上游时一起更新 `upstream.lock` 的 `commit` 和 `version`。`version` 写入 Host 的 `release.json`，供界面显示。可用 `CINDY_HOST_VERSION` 覆盖，与飞牛包版本 `CINDY_FNOS_VERSION` 独立。
 - `CINDY_HOST_REGION` 在构建 Host 时指定，默认为 `cn`（中国大陆版），国际版用 `global`。`build-fpk.sh` 从 Host 压缩包的 `release.json` 读取 `region`，缺失或无效会停止打包。
-- 用 Debian 12：飞牛基于 Debian 12（glibc 2.36），而产物里的原生模块是在构建机上编译的。
-- 首次运行时 `pnpm install` 要下载全部 harness，大约 20 分钟。
+- 用 Debian 12：飞牛基于 Debian 12（glibc 2.36），而产物里的原生模块（如 `better-sqlite3`、`cindy-tree-observer` ELF）是在构建机上由 `build-essential` 提供的 `cc` 原生编译的（`cindy-tree-observer` 要求原生架构匹配，不支持跨架构编译）；`node-pty@1.2.0-beta.15` 使用包内自带的 `prebuilds/linux-{x64,arm64}/pty.node`。
+- 按需下载 harness 二进制：`build-host.sh` 在 `pnpm install` 阶段设置 `XDT_SKIP_AGENT_BIN_INSTALL=1`（跳过不会打包的 Claude Code / Codex 下载），再显式执行 `node scripts/ensure-agent-binaries.mjs --kinds=pi,ripgrep`（fail-closed）。如处于共享 IP 或 CI 环境，可在宿主机导出 `GITHUB_TOKEN`（`build-machine.sh` 通过 `docker exec -e GITHUB_TOKEN` 透传变量名而不写入命令行参数或日志），避免 GitHub API 匿名限流导致下载失败。
 - 只安装构建机自己平台的原生包：上游 `pnpm-workspace.yaml` 的 `supportedArchitectures` 会装上 Windows、macOS 和 x64 的可选包（约 2GB），`build-host.sh` 与 `upstream-check.sh` 安装时加 `--os=linux --cpu=<本机架构>`。pnpm 11 在每次 `run`／`exec` 前会按 yaml 检查并重装依赖，两个脚本都设了 `pnpm_config_verify_deps_before_run=false`，否则这些包又会被装回来。Host 产物不包含这些包，不受影响。
 - `pnpm store prune` 按锁文件判断包是否还在使用，上游锁文件列着所有平台，所以已经装过的其他平台包会一直留在 pnpm 仓库里，prune 删不掉。要清掉只能删除 pnpm 仓库（`~/.local/share/pnpm/store`）和两份 `node_modules` 后重装（需要重新下载依赖；harness 二进制在 `apps/*-bin`，不受影响）。
 - Host 构建需要 Playwright 的 Chromium，脚本用同版本的 `playwright-core` CLI 安装。
@@ -158,17 +158,17 @@ python3 -m py_compile scripts/lib/check-renderer.py
 
 ```bash
 scripts/build-host.sh amd64                                   # Mac 开发 VM 用 arm64；默认 CINDY_WEB_BASE=/app/cindy/、CINDY_HOST_REGION=cn
-CINDY_FNOS_VERSION=<版本> scripts/build-fpk.sh amd64          # 输出 build/fpk/cindy-<版本>-amd64.fpk
+CINDY_FNOS_VERSION=<版本> scripts/build-fpk.sh amd64          # 输出 build/fpk/cindy-<版本>-<region>-amd64.fpk
 
 F() { .agents/skills/fnos-cli/scripts/fnos-cli --profile dev-vm --allow-insecure-http "$@"; }
-F app install-fpk build/fpk/cindy-<版本>-amd64.fpk --volume-id 1 \
+F app install-fpk build/fpk/cindy-<版本>-cn-amd64.fpk --volume-id 1 \
   --api-scope '{"trim.file.path":true,"trim.file.sharedAccess":true,"trim.file.userAccess":true}' \
   --custom-parameters '[{"key":"wizard_region","value":"cn"}]' --dry-run --yes   # 先预检，再去掉 --dry-run
 ```
 
 - `--custom-parameters` 的 `wizard_region` 填安装包对应的 `cn` 或 `global`。向导只显示包内版本，此参数无法切换版本。
 - 默认使用 Cindy 原版网页登录（`patches/0005`），`CINDY_FNOS_ADAPTER_LOGIN=1` 才启用 Adapter 的命令行登录包装页。
-- 打包时检查首页引用的脚本和链接、`shim.js`、品牌图和 `fnos-bridge.js`。`@trimjs/web-app` 缓存缺失时尝试通过 npm 获取，离线时若 SDK 不可用，打包会告警，原生能力会降级。
+- 打包时以 fail-closed 方式校验 `release.json`（区域）、首页引用的脚本和链接（`scripts/lib/check-renderer.py`）、`shim.js`、品牌图、`fnos-bridge.js` 以及法律声明文件（`LICENSE`、`NOTICE`、`THIRD_PARTY_NOTICES.md`）。`@trimjs/web-app` 缓存缺失时尝试通过 npm 获取并校验 SHA-256，离线时若 SDK 不可用，打包会告警，原生能力会降级。
 - 升级已安装的应用只能在应用中心「手动安装 → 从电脑上传」，由人在界面上操作（`install-fpk` 不能覆盖安装，见平台笔记）。
 - 已安装时 `install-fpk` 会报 10236「应用已存在」。由于本包包含 `wizard/uninstall` 卸载向导，当前 `fnos-cli app uninstall` 不支持传 `--custom-parameters`，需在应用中心图形界面点击卸载（默认保留数据与凭据）；若需干净重装，可在卸载向导选「永久删除」，或手动用 sudo 删除 `@appdata`、`@appconf`、`@apphome`、`@appshare`、`@appmeta` 下的 `cindy`（见平台笔记）并执行 `sudo fstrim -av`。
 
@@ -235,9 +235,9 @@ x86_64 Linux 或已开启嵌套虚拟化（`/dev/kvm`）的 WSL2 可用 `scripts
    ```bash
    scripts/dev-vm/kvm.sh stop
    scripts/dev-vm/kvm.sh snapshot save baseline-btrfs
-   scripts/dev-vm/kvm.sh start    # Web UI: 127.0.0.1:5666，SSH 转发端口: 2222
+   scripts/dev-vm/kvm.sh start    # Web UI: 0.0.0.0:5666（可用 FNOS_VM_WEB_PORT 覆盖），SSH: 127.0.0.1:2222（可用 FNOS_VM_PORT 覆盖）
    ```
-4. 在 `.env.local` 中额外设置 `FNOS_VM_HOST=127.0.0.1`、`FNOS_VM_PORT=2222`，即可照常使用 `scripts/dev-vm/vm-ssh.sh` 与 `fnos-cli`。需要恢复干净基线时先 `kvm.sh stop` 再 `kvm.sh snapshot restore baseline-btrfs`。
+4. 在 `.env.local` 中设置 `FNOS_VM_HOST=127.0.0.1` 与 `FNOS_VM_PORT=<SSH 端口>`（WSL2 若宿主机已占用 `2222` 端口，可在启动和 SSH 时统一传 `FNOS_VM_PORT=22222`），即可照常使用 `scripts/dev-vm/vm-ssh.sh` 与 `fnos-cli`。需要恢复干净基线时先 `kvm.sh stop` 再 `kvm.sh snapshot restore baseline-btrfs`。
 
 ## 需要人工参与的步骤
 
@@ -254,7 +254,7 @@ x86_64 Linux 或已开启嵌套虚拟化（`/dev/kvm`）的 WSL2 可用 `scripts
 ## GitHub Actions CI 与发布
 
 - `.github/workflows/ci.yml`：每次 push 到 `main`、PR 或手动触发运行，执行全套离线单测（Node 22.22.3）、全部脚本 `bash -n`、`check-renderer.py` 语法检查、补丁头检查，并从 `makecindy/cindy` 浅拉 `upstream.lock` 锁定的 commit 验证全部 `patches/*.patch` 可按顺序干净应用。
-- `.github/workflows/release.yml`：推送 `v*` tag 或手动触发运行（支持选 `region: cn | global` 与 `publish_release`），先跑完整离线校验，再在 `ubuntu-latest`（`amd64`）与 `ubuntu-24.04-arm`（`arm64`）上用 Docker 构建 Host 与 `.fpk`，核对并汇总 `SHA256SUMS.txt`，仅在最终 `release` 任务提升 `contents: write` 权限发布 GitHub Release。
+- `.github/workflows/release.yml`：推送 `v*` tag 或手动触发运行（支持选 `region: cn | global` 与 `publish_release`），先跑完整离线校验，再在 `ubuntu-latest`（`amd64`）与 `ubuntu-24.04-arm`（`arm64`）上用 Docker 构建 Host 与 `.fpk`（透传 `GITHUB_TOKEN` 避免拉取 harness 时触发 GitHub API 匿名限流），核对并汇总 `SHA256SUMS.txt`，仅在最终 `release` 任务提升 `contents: write` 权限发布 GitHub Release。
 
 ## 验收证据
 
